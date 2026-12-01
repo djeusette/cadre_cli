@@ -149,7 +149,8 @@ func cardAfterwards(card api.QueueCard) string {
 }
 
 // projectsText is a row per project: name, `1 of 4`, `2 · <title>`, the state's label and the next step, with `-`
-// for what a project has none of.
+// for what a project has none of. A project whose design waits for approvals ends with ` · design not validated`
+// after its next step, or `design not validated` in place of the `-`.
 func projectsText(projects []api.ProjectRow) string {
 	rows := make([][]string, len(projects))
 	for i, p := range projects {
@@ -160,6 +161,9 @@ func projectsText(projects []api.ProjectRow) string {
 		}
 		if p.NextStep != nil {
 			rows[i][4] = p.NextStep.Text
+		}
+		if designPending(p.Design) {
+			rows[i][4] = withDesignWarning(p.NextStep)
 		}
 	}
 	return table(rows)
@@ -202,7 +206,8 @@ func pad(text string, width int) string {
 	return text + strings.Repeat(" ", max(0, width-utf8.RuneCountInString(text)))
 }
 
-// projectStatusText is the project's header and next step, then each milestone with its steps.
+// projectStatusText is the project's header, a line when its design isn't validated, and its next step, then each
+// milestone with its steps.
 func projectStatusText(project api.ProjectStatus) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s · %d of %d deployed", project.Name, project.Deployed, project.Total)
@@ -213,6 +218,9 @@ func projectStatusText(project api.ProjectStatus) string {
 		b.WriteString(" · Archived")
 	}
 	b.WriteString("\n")
+	if designPending(project.Design) {
+		fmt.Fprintf(&b, "Design not validated · %d of %d approvals\n", project.Design.Approvals, project.Design.Required)
+	}
 	if project.NextStep != nil {
 		fmt.Fprintf(&b, "Next: %s\n", nextStepText(*project.NextStep))
 	}
@@ -229,6 +237,20 @@ func projectStatusText(project api.ProjectStatus) string {
 		}
 	}
 	return b.String()
+}
+
+// designPending is whether the server reports the project's design as waiting for approvals.
+func designPending(design *api.Design) bool {
+	return design != nil && design.State == "pending"
+}
+
+// withDesignWarning is the projects table's last cell for a project whose design isn't validated: its next step, if
+// it has one, then the warning.
+func withDesignWarning(next *api.NextStep) string {
+	if next == nil {
+		return "design not validated"
+	}
+	return next.Text + " · design not validated"
 }
 
 func nextStepText(next api.NextStep) string {

@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -167,6 +168,16 @@ const projectStatusBody = `{
      "next_step":{"text":"Deploy colette-api","meta":"ships #418","pull_requests":[]}}
   ]}`
 
+const projectStatusWant = "Wish reminders · 1 of 4 deployed\n" +
+	"Next: Deploy colette-api · ships #418; then club-mobile #91 needs a second approval\n" +
+	"\n" +
+	"1 · Sign up for reminders  Deployed\n" +
+	"    colette-api  #410  Deployed\n" +
+	"2 · Set a reminder in the app  Can deploy\n" +
+	"    colette-api  #418  Merged\n" +
+	"    club-mobile  no PR yet\n" +
+	"    Next: Deploy colette-api · ships #418\n"
+
 func TestProjectStatusPrintsMilestones(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 200, projectStatusBody, &got)
@@ -175,16 +186,7 @@ func TestProjectStatusPrintsMilestones(t *testing.T) {
 	if code := cli.Run([]string{"status", "wish-reminders"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	want := "Wish reminders · 1 of 4 deployed\n" +
-		"Next: Deploy colette-api · ships #418; then club-mobile #91 needs a second approval\n" +
-		"\n" +
-		"1 · Sign up for reminders  Deployed\n" +
-		"    colette-api  #410  Deployed\n" +
-		"2 · Set a reminder in the app  Can deploy\n" +
-		"    colette-api  #418  Merged\n" +
-		"    club-mobile  no PR yet\n" +
-		"    Next: Deploy colette-api · ships #418\n"
-	if h.out.String() != want {
+	if want := projectStatusWant; h.out.String() != want {
 		t.Errorf("stdout = %q\nwant     %q", h.out, want)
 	}
 	if got.method != "GET" || got.path != "/api/projects/wish-reminders/status" {
@@ -455,5 +457,87 @@ func TestStatusProjectsTableShowsTheNextStepTextWithoutItsMeta(t *testing.T) {
 		"  Abc   1 of 2  1 · Ab  Go  Deploy api\n"
 	if h.out.String() != want {
 		t.Errorf("stdout = %q\nwant     %q", h.out, want)
+	}
+}
+
+// withDesign puts a "design" field before the first anchor in body, and fails the test when body has no anchor, so no
+// case passes with no design sent.
+func withDesign(t *testing.T, body, anchor, value string) string {
+	t.Helper()
+	got := strings.Replace(body, anchor, `"design":`+value+`,`+anchor, 1)
+	if got == body {
+		t.Fatalf("no %q in the body", anchor)
+	}
+	return got
+}
+
+func design(state string, approvals int) string {
+	return fmt.Sprintf(`{"state":%q,"approvals":%d,"required":2,"canvas_url":"https://claude.ai/design/x","project_url":"https://cadre.test/projects/p"}`,
+		state, approvals)
+}
+
+func TestStatusSaysWhichProjectsDesignIsNotValidated(t *testing.T) {
+	var got statusRequest
+	body := `{"can_deploy":[],"nothing_to_ship":[],"not_tracked":[],"projects":[
+	  {"slug":"a","name":"Pending","deployed":0,"total":2,"current":{"number":1,"title":"One","state":"x","state_label":"Go"},"next_step":{"text":"Start a/1","meta":"","pull_requests":[]}},
+	  {"slug":"b","name":"Validated","deployed":0,"total":2,"current":{"number":1,"title":"One","state":"x","state_label":"Go"},"next_step":{"text":"Start b/1","meta":"","pull_requests":[]}},
+	  {"slug":"c","name":"None","deployed":0,"total":2,"current":{"number":1,"title":"One","state":"x","state_label":"Go"},"next_step":{"text":"Start c/1","meta":"","pull_requests":[]}},
+	  {"slug":"d","name":"Older","deployed":0,"total":2,"current":{"number":1,"title":"One","state":"x","state_label":"Go"},"next_step":{"text":"Start d/1","meta":"","pull_requests":[]}},
+	  {"slug":"e","name":"Empty","deployed":0,"total":0,"current":null,"next_step":null}]}`
+	body = withDesign(t, body, `"name":"Pending"`, design("pending", 1))
+	body = withDesign(t, body, `"name":"Validated"`, design("validated", 2))
+	body = withDesign(t, body, `"name":"None"`, `{"state":"none","approvals":0,"required":2,"canvas_url":null,"project_url":"u"}`)
+	body = withDesign(t, body, `"name":"Empty"`, design("pending", 0))
+	srv := statusServer(t, 200, body, &got)
+	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+
+	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := "Can deploy now: nothing\n\nProjects (5 active)\n" +
+		"  Pending     0 of 2  1 · One  Go  Start a/1 · design not validated\n" +
+		"  Validated   0 of 2  1 · One  Go  Start b/1\n" +
+		"  None        0 of 2  1 · One  Go  Start c/1\n" +
+		"  Older       0 of 2  1 · One  Go  Start d/1\n" +
+		"  Empty       0 of 0  -        -   design not validated\n"
+	if h.out.String() != want {
+		t.Errorf("stdout = %q\nwant     %q", h.out, want)
+	}
+}
+
+func TestProjectStatusSaysTheDesignIsNotValidated(t *testing.T) {
+	for _, approvals := range []int{0, 1} {
+		var got statusRequest
+		body := withDesign(t, projectStatusBody, `"milestones":[`, design("pending", approvals))
+		srv := statusServer(t, 200, body, &got)
+		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+
+		if code := cli.Run([]string{"status", "wish-reminders"}, h.deps); code != 0 {
+			t.Fatalf("code = %d, stderr %q", code, h.errb)
+		}
+		want := strings.Replace(projectStatusWant, "deployed\n",
+			fmt.Sprintf("deployed\nDesign not validated · %d of 2 approvals\n", approvals), 1)
+		if h.out.String() != want {
+			t.Errorf("%d approvals: stdout = %q\nwant     %q", approvals, h.out, want)
+		}
+	}
+}
+
+func TestProjectStatusSaysNothingOfAValidatedOrAbsentDesign(t *testing.T) {
+	for name, body := range map[string]string{
+		"validated": withDesign(t, projectStatusBody, `"milestones":[`, design("validated", 3)),
+		"none":      withDesign(t, projectStatusBody, `"milestones":[`, `{"state":"none","approvals":0,"required":2,"canvas_url":null,"project_url":"u"}`),
+		"absent":    projectStatusBody,
+	} {
+		var got statusRequest
+		srv := statusServer(t, 200, body, &got)
+		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+
+		if code := cli.Run([]string{"status", "wish-reminders"}, h.deps); code != 0 {
+			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
+		}
+		if h.out.String() != projectStatusWant {
+			t.Errorf("%s: stdout = %q\nwant     %q", name, h.out, projectStatusWant)
+		}
 	}
 }

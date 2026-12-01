@@ -51,7 +51,8 @@ that URL, and only that one.`,
 				forms:   []string{"[<project>]"},
 				about: `Prints what can deploy now and each active project's current milestone and
 next step. With a project, prints its milestones, each with its state, its PRs
-in deploy order and its next step.`,
+in deploy order and its next step. Both say when a project's design isn't
+validated.`,
 				flags:    []helpRow{{"--json", "Print the server's answer as JSON"}},
 				examples: []string{"cadre status", "cadre status wish-reminders"},
 			},
