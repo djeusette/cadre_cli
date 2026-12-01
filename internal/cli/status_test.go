@@ -462,9 +462,9 @@ func TestStatusProjectsTableShowsTheNextStepTextWithoutItsMeta(t *testing.T) {
 
 // withDesign puts a "design" field before the first anchor in body, and fails the test when body has no anchor, so no
 // case passes with no design sent.
-func withDesign(t *testing.T, body, anchor, design string) string {
+func withDesign(t *testing.T, body, anchor, value string) string {
 	t.Helper()
-	got := strings.Replace(body, anchor, `"design":`+design+`,`+anchor, 1)
+	got := strings.Replace(body, anchor, `"design":`+value+`,`+anchor, 1)
 	if got == body {
 		t.Fatalf("no %q in the body", anchor)
 	}

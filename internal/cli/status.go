@@ -149,7 +149,8 @@ func cardAfterwards(card api.QueueCard) string {
 }
 
 // projectsText is a row per project: name, `1 of 4`, `2 · <title>`, the state's label and the next step, with `-`
-// for what a project has none of.
+// for what a project has none of. A project whose design waits for approvals ends with ` · design not validated`
+// after its next step, or `design not validated` in place of the `-`.
 func projectsText(projects []api.ProjectRow) string {
 	rows := make([][]string, len(projects))
 	for i, p := range projects {
