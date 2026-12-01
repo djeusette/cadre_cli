@@ -579,3 +579,23 @@ func TestProjectCreateHelpGivesArtifactDesignLinks(t *testing.T) {
 		t.Errorf("help project create still gives a claude.ai/design/p link")
 	}
 }
+
+// The help and the README both say cadre status names a design that isn't validated.
+func TestStatusDesignWarningIsDocumented(t *testing.T) {
+	srv, _ := helpServer(t)
+	h := newHarness(t, srv, nil)
+	if code := cli.Run([]string{"help", "status"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "its next step. Both say when a project's design isn't validated."
+	for name, text := range map[string]string{"help": h.out.String(), "README": string(readme)} {
+		if !strings.Contains(strings.Join(strings.Fields(text), " "), want) {
+			t.Errorf("%s doesn't say %q", name, want)
+		}
+	}
+}

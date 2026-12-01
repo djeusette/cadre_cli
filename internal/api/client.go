@@ -643,6 +643,7 @@ type ProjectRow struct {
 	Total    int             `json:"total"`
 	Current  *MilestoneState `json:"current"`
 	NextStep *NextStep       `json:"next_step"`
+	Design   *Design         `json:"design"`
 }
 
 // MilestoneState is a milestone's number, title and state, with the label the Overview shows for it.
@@ -661,6 +662,16 @@ type NextStep struct {
 	PullRequests []PullLink `json:"pull_requests"`
 }
 
+// Design is where a project's design stands: State is pending while it waits for Required approvals of its current
+// design, validated once it has them, and none otherwise. A server that doesn't report it leaves the field nil.
+type Design struct {
+	State      string  `json:"state"`
+	Approvals  int     `json:"approvals"`
+	Required   int     `json:"required"`
+	CanvasURL  *string `json:"canvas_url"`
+	ProjectURL string  `json:"project_url"`
+}
+
 // PullLink is a pull request a next step names.
 type PullLink struct {
 	Number int    `json:"number"`
@@ -676,6 +687,7 @@ type ProjectStatus struct {
 	Deployed   int               `json:"deployed"`
 	Total      int               `json:"total"`
 	NextStep   *NextStep         `json:"next_step"`
+	Design     *Design           `json:"design"`
 	Milestones []MilestoneStatus `json:"milestones"`
 	Raw        []byte            `json:"-"`
 }
