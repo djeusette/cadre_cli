@@ -56,7 +56,7 @@ func parseServerURL(raw string) (string, bool) {
 }
 
 func login(ctx context.Context, s *session, _ []string) int {
-	started, err := s.client.StartLogin(ctx)
+	started, err := s.client.StartLogin(ctx, computerName(s.env))
 	if err != nil {
 		return s.failAPI(err)
 	}
@@ -142,4 +142,16 @@ func pollForApproval(ctx context.Context, s *session, started api.Login) (api.Re
 		}
 	}
 	return api.Redeemed{}, api.ErrExpired
+}
+
+// computerName is this computer's hostname without macOS's .local, or empty when it can't be read.
+func computerName(env Env) string {
+	if env.Hostname == nil {
+		return ""
+	}
+	name, err := env.Hostname()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(name, ".local")
 }

@@ -599,3 +599,23 @@ func TestStatusDesignWarningIsDocumented(t *testing.T) {
 		}
 	}
 }
+
+// The help and the README both say login names the key after this computer.
+func TestLoginNamesTheKeyIsDocumented(t *testing.T) {
+	srv, _ := helpServer(t)
+	h := newHarness(t, srv, nil)
+	if code := cli.Run([]string{"help", "login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "The key is named after this computer, as Cadre's Keys page lists it."
+	for name, text := range map[string]string{"help": h.out.String(), "README": string(readme)} {
+		if !strings.Contains(strings.Join(strings.Fields(text), " "), want) {
+			t.Errorf("%s doesn't say %q", name, want)
+		}
+	}
+}
