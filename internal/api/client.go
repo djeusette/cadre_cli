@@ -236,10 +236,15 @@ type Client struct {
 	HTTP      *http.Client
 }
 
-// StartLogin begins a device login.
-func (c *Client) StartLogin(ctx context.Context) (Login, error) {
+// StartLogin begins a device login. name, this computer's, is what the server names the API key after; an empty
+// one sends no body, as older CLIs did.
+func (c *Client) StartLogin(ctx context.Context, name string) (Login, error) {
 	var login Login
-	status, body, err := c.do(ctx, http.MethodPost, "/api/cli/logins", nil)
+	payload, err := loginBody(name)
+	if err != nil {
+		return login, err
+	}
+	status, body, err := c.do(ctx, http.MethodPost, "/api/cli/logins", payload)
 	if err != nil {
 		return login, err
 	}
@@ -247,6 +252,13 @@ func (c *Client) StartLogin(ctx context.Context) (Login, error) {
 		return login, &StatusError{Status: status}
 	}
 	return login, c.decode(status, body, &login)
+}
+
+func loginBody(name string) ([]byte, error) {
+	if name == "" {
+		return nil, nil
+	}
+	return json.Marshal(map[string]string{"name": name})
 }
 
 // RedeemLogin exchanges an approved device code for an API key.

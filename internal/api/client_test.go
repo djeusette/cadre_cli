@@ -42,7 +42,7 @@ func rateLimited(retryAfter string) http.HandlerFunc {
 func TestEveryCallMapsTooManyRequests(t *testing.T) {
 	ctx := context.Background()
 	calls := map[string]func(*api.Client) error{
-		"start login":    func(c *api.Client) error { _, err := c.StartLogin(ctx); return err },
+		"start login":    func(c *api.Client) error { _, err := c.StartLogin(ctx, ""); return err },
 		"redeem login":   func(c *api.Client) error { _, err := c.RedeemLogin(ctx, "dev"); return err },
 		"me":             func(c *api.Client) error { _, err := c.Me(ctx); return err },
 		"create project": func(c *api.Client) error { _, err := c.CreateProject(ctx, []byte(`{}`)); return err },
@@ -213,7 +213,7 @@ func TestUnexpectedStatusNamesStatusNotKey(t *testing.T) {
 
 func TestStartLogin(t *testing.T) {
 	c := newClient(t, reply(201, `{"user_code":"ABCD-EFGH","device_code":"d","verification_uri":"http://x/cli/authorize?code=ABCD-EFGH","expires_in":600,"interval":2}`))
-	got, err := c.StartLogin(context.Background())
+	got, err := c.StartLogin(context.Background(), "")
 	if err != nil || got.UserCode != "ABCD-EFGH" || got.DeviceCode != "d" || got.ExpiresIn != 600 || got.Interval != 2 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
@@ -1381,5 +1381,21 @@ func TestProjectStatusEscapesTheSlugAndMapsNotFound(t *testing.T) {
 	}
 	if paths[1] != "/api/projects/Wish%2F1/status" {
 		t.Fatalf("escaped path = %s", paths[1])
+	}
+}
+
+func TestStartLoginSendsTheComputerName(t *testing.T) {
+	for name, want := range map[string]string{"ada-mbp": `{"name":"ada-mbp"}`, "": ""} {
+		c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if string(b) != want {
+				t.Errorf("name %q: body = %q, want %q", name, b, want)
+			}
+			w.WriteHeader(201)
+			io.WriteString(w, `{"user_code":"ABCD-EFGH","device_code":"d","verification_uri":"u","expires_in":600,"interval":2}`)
+		})
+		if _, err := c.StartLogin(context.Background(), name); err != nil {
+			t.Fatalf("name %q: %v", name, err)
+		}
 	}
 }

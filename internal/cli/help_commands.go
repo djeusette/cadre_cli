@@ -33,7 +33,8 @@ var helpSections = []helpSection{
 				forms:   []string{"--url <url>"},
 				about: `Opens the server's approval page. Once you approve, cadre stores the URL and a
 personal API key in ~/.config/cadre/config.json. Every other command talks to
-that URL, and only that one.`,
+that URL, and only that one. The key is named after this computer, as Cadre's
+Keys page lists it.`,
 				flags: []helpRow{
 					{"--url <url>", "The Cadre server to sign in to. Required"},
 					{"--json", "Print the email and URL as JSON"},

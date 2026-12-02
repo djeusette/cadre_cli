@@ -22,6 +22,7 @@ func main() {
 		Sleep:       time.Sleep,
 		GitHubURL:   release.GitHubURL,
 		Executable:  os.Executable,
+		Hostname:    os.Hostname,
 		Version:     version,
 	}
 	os.Exit(cli.Run(os.Args[1:], env))

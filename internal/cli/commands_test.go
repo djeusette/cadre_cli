@@ -4302,3 +4302,38 @@ func TestLinkTakesNoArguments(t *testing.T) {
 		t.Errorf("the server was called: %+v", got)
 	}
 }
+
+func TestLoginNamesTheKeyAfterThisComputer(t *testing.T) {
+	for label, c := range map[string]struct {
+		hostname func() (string, error)
+		want     string
+	}{
+		"a macOS name":  {func() (string, error) { return "ada-mbp.local", nil }, `{"name":"ada-mbp"}`},
+		"a plain name":  {func() (string, error) { return "build-01", nil }, `{"name":"build-01"}`},
+		"no hostname":   {nil, ""},
+		"a failed read": {func() (string, error) { return "half-read", errors.New("no name") }, ""},
+	} {
+		var got string
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/cli/logins":
+				b, _ := io.ReadAll(r.Body)
+				got = string(b)
+				writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+srv.URL+`/cli/authorize?code=ABCD-EFGH","expires_in":600,"interval":2}`)
+			case "/api/cli/logins/redeem":
+				writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z"}`)
+			}
+		}))
+		h := newHarness(t, srv, nil)
+		h.deps.Hostname = c.hostname
+
+		if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+			t.Fatalf("%s: code = %d, stderr %q", label, code, h.errb)
+		}
+		if got != c.want {
+			t.Errorf("%s: body = %q, want %q", label, got, c.want)
+		}
+		srv.Close()
+	}
+}

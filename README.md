@@ -29,7 +29,7 @@ cadre spec push wish-reminders/2 spec.md --base <version>
 
 | Command | What it does |
 | --- | --- |
-| `cadre login --url <url>` | Signs in to the Cadre at `<url>` from the browser, and stores that URL and a personal API key. The URL is required |
+| `cadre login --url <url>` | Signs in to the Cadre at `<url>` from the browser, and stores that URL and a personal API key. The key is named after this computer, as Cadre's Keys page lists it. The URL is required |
 | `cadre whoami` | Shows the server and the account you're signed in as |
 | `cadre status [<project>]` | Prints what can deploy now and each active project's current milestone and next step. With a project, prints its milestones, each with its state, its PRs in deploy order and its next step. Both say when a project's design isn't validated. With `--json`, prints the answer as received |
 | `cadre project create <file>` | Registers a project, its milestones and their deploy order, with each milestone's spec and design link and the project's design canvas link when the file has them |
