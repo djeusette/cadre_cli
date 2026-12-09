@@ -756,6 +756,14 @@ func TestAddAccountStatuses(t *testing.T) {
 		body   string
 		check  func(error) bool
 	}{
+		{403, `{"error":"forbidden","message":"Only an owner of Colette can do this."}`, func(err error) bool {
+			var ferr *api.ForbiddenError
+			return errors.As(err, &ferr) && ferr.Message == "Only an owner of Colette can do this." && err.Error() == ferr.Message
+		}},
+		{403, `{"error":"forbidden"}`, func(err error) bool {
+			var ferr *api.ForbiddenError
+			return errors.As(err, &ferr) && err.Error() == "only an owner of the organization can do this"
+		}},
 		{404, `{"error":"platform_not_found"}`, func(err error) bool { return errors.Is(err, api.ErrPlatformNotFound) }},
 		{404, `{"error":"other"}`, func(err error) bool { var serr *api.StatusError; return errors.As(err, &serr) && serr.Status == 404 }},
 		{422, `{"error":"token_refused"}`, func(err error) bool { return errors.Is(err, api.ErrTokenRefused) }},
@@ -802,6 +810,14 @@ func TestRemoveAccountStatuses(t *testing.T) {
 		body   string
 		check  func(error) bool
 	}{
+		{403, `{"error":"forbidden","message":"Only an owner of Colette can do this."}`, func(err error) bool {
+			var ferr *api.ForbiddenError
+			return errors.As(err, &ferr) && ferr.Message == "Only an owner of Colette can do this." && err.Error() == ferr.Message
+		}},
+		{403, `{"error":"forbidden"}`, func(err error) bool {
+			var ferr *api.ForbiddenError
+			return errors.As(err, &ferr) && err.Error() == "only an owner of the organization can do this"
+		}},
 		{404, `{"error":"account_not_found"}`, func(err error) bool { return errors.Is(err, api.ErrAccountNotFound) }},
 		{404, `{"error":"platform_not_found"}`, func(err error) bool { return errors.Is(err, api.ErrPlatformNotFound) }},
 		{409, `{"error":"account_in_use","repos":["colette-api","colette-web"]}`, func(err error) bool {

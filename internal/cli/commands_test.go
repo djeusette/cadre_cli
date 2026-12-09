@@ -2093,6 +2093,8 @@ func TestFlyOrgErrors(t *testing.T) {
 		{add, 401, `{"error":"unauthorized"}`, func(server string) string {
 			return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
 		}},
+		{add, 403, `{"error":"forbidden","message":"Only an owner of Colette can do this."}`, func(string) string { return "Only an owner of Colette can do this.\n" }},
+		{remove, 403, `{"error":"forbidden","message":"Only an owner of Colette can do this."}`, func(string) string { return "Only an owner of Colette can do this.\n" }},
 		{remove, 404, `{"error":"account_not_found"}`, func(server string) string { return "No Fly org acme on " + server + ".\n" }},
 		{remove, 409, `{"error":"account_in_use","repos":["colette-api","colette-web"]}`, func(string) string {
 			return "acme still reads colette-api, colette-web. Unset or move those targets first.\n"
