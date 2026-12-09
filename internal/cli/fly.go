@@ -139,7 +139,10 @@ func apps(n int) string {
 func (s *session) accountFailure(err error, platform, noun, name string) int {
 	display := displayName(platform)
 	var inUse *api.AccountInUseError
+	var forbidden *api.ForbiddenError
 	switch {
+	case errors.As(err, &forbidden):
+		fmt.Fprintln(s.env.Stderr, forbidden.Error())
 	case errors.Is(err, api.ErrTokenRefused):
 		fmt.Fprint(s.env.Stderr, tokenRefused(platform, name))
 	case errors.Is(err, api.ErrOrgNotFound):

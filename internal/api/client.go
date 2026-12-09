@@ -63,6 +63,17 @@ func (e *AccountInUseError) Error() string {
 	return "account is in use by " + strings.Join(e.Repos, ", ")
 }
 
+// ForbiddenError is the server's 403 for a change only an owner of the organization may make. Message is the
+// server's own words, naming the organization; an answer without one reads as a general sentence.
+type ForbiddenError struct{ Message string }
+
+func (e *ForbiddenError) Error() string {
+	if e.Message == "" {
+		return "only an owner of the organization can do this"
+	}
+	return e.Message
+}
+
 // ProjectChangedError is the server's 409 for an update of a project that changed since it was pulled.
 // Version is the project's current version.
 type ProjectChangedError struct{ Version int }
@@ -958,13 +969,16 @@ func (c *Client) RemoveAccount(ctx context.Context, platform, name string) (Remo
 // one with an error code, one with validation errors.
 func accountStatusError(status int, body []byte) error {
 	var answer struct {
-		Error string   `json:"error"`
-		Repos []string `json:"repos"`
+		Error   string   `json:"error"`
+		Message string   `json:"message"`
+		Repos   []string `json:"repos"`
 	}
 	_ = json.Unmarshal(body, &answer)
 	switch {
 	case status == http.StatusUnauthorized:
 		return ErrUnauthorized
+	case status == http.StatusForbidden && answer.Error == "forbidden":
+		return &ForbiddenError{Message: answer.Message}
 	case status == http.StatusNotFound && answer.Error == "platform_not_found":
 		return ErrPlatformNotFound
 	case status == http.StatusNotFound && answer.Error == "account_not_found":
