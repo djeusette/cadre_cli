@@ -328,7 +328,7 @@ func renameApp(ctx context.Context, s *session, repo, app, name string) int {
 		fmt.Fprint(s.env.Stdout, string(renamed.Raw))
 		return 0
 	}
-	fmt.Fprintf(s.env.Stdout, "Renamed %s's %s app to %s.", repo, displayName(renamed.Platform), oneLine(renamed.Name))
+	fmt.Fprintf(s.env.Stdout, "Renamed %s's %s app to %s.", oneLine(renamed.Repo), displayName(renamed.Platform), oneLine(renamed.Name))
 	if len(renamed.FormerNames) > 0 {
 		fmt.Fprintf(s.env.Stdout, " Its former names still find it: %s.", joinNames(renamed.FormerNames))
 	}

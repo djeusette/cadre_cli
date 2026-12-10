@@ -1125,9 +1125,19 @@ func TestRenameAppStatuses(t *testing.T) {
 	if !errors.As(err, &verr) || len(verr.Errors) != 1 || verr.Errors[0].Path != "name" || verr.Errors[0].Message != "is taken" {
 		t.Errorf("err = %v", err)
 	}
-	c = newClient(t, reply(404, `{"error":"target_not_found"}`))
-	if _, err := c.RenameApp(context.Background(), "kinfield", "linear", "x"); !errors.Is(err, api.ErrTargetNotFound) {
-		t.Errorf("err = %v", err)
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{404, `{"error":"target_not_found"}`, api.ErrTargetNotFound},
+		{404, `{"error":"repository_not_found"}`, api.ErrRepositoryNotFound},
+		{401, `{"error":"unauthorized"}`, api.ErrUnauthorized},
+	} {
+		c = newClient(t, reply(tc.status, tc.body))
+		if _, err := c.RenameApp(context.Background(), "kinfield", "linear", "x"); !errors.Is(err, tc.want) {
+			t.Errorf("%d %s: err = %v", tc.status, tc.body, err)
+		}
 	}
 }
 

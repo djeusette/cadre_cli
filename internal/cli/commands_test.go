@@ -2468,6 +2468,19 @@ func TestRepoRename(t *testing.T) {
 	}
 }
 
+func TestRepoRenamePrintsTheAnswersRepo(t *testing.T) {
+	var got linkRequest
+	srv := linkServer(t, 200, renamedBody, &got)
+	h := newHarness(t, srv, colette(), nil)
+
+	if code := cli.Run([]string{"repo", "rename", "Colette-API", "linear", "kinfield"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Renamed colette-api's Fly app to kinfield. Its former names still find it: linear.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q", h.out)
+	}
+}
+
 func TestRepoRenameWithNoFormerNames(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-api","platform":"fly","name":"kinfield","former_names":[]}`, &got)
