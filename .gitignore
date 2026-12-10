@@ -1,2 +1,5 @@
 # GoReleaser output
 /dist/
+
+# Break check ledger
+/.breaks/
