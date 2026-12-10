@@ -258,7 +258,7 @@ key add and cadre google-play account add. repo show lists each store's build.
 					{"--status-url <url>", "An https URL cadre checks to tell if the app is live"},
 					{"--no-status-url", "Set no status URL, not the platform's default"},
 					{"--vercel-project <id>", "Connect the repo to a Vercel project cadre tracks"},
-					{"--name <app>", "The app's name: else the Fly app's"},
+					{"--name <app>", "The app's name; on Fly, the Fly app's if left out"},
 					{"", "A new Vercel app needs one"},
 					{"--vercel-dir <folder>", "The folder the app deploys from. Vercel only"},
 					{"--app-store-app <id>", "Connect a mobile app to its App Store app"},
@@ -301,7 +301,7 @@ the repo's target there, when the repo has one app on it.`,
 			},
 			{
 				name:    "repo rename",
-				summary: "Renames a repo's app in Cadre",
+				summary: "Rename a repo's app in Cadre",
 				forms:   []string{"<repo> <app> <new-name>"},
 				about: `The app keeps its deploys, PRs and steps. Its old name becomes a former name
 that Cadre: lines and --app still find. <app> may be the app's name, a former

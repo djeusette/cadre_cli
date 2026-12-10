@@ -605,9 +605,9 @@ type Target struct {
 	NotLiveSince  *time.Time `json:"not_live_since"`
 	// Stores are a mobile app's stores, each with the build that is public there; empty on other platforms.
 	Stores []TargetStore `json:"stores"`
-	Raw    []byte        `json:"-"`
-
-	FormerNames []string `json:"former_names"` // the names it had before it was renamed; empty when never, or on an older server
+	// FormerNames are the names it had before it was renamed; empty when never, or on an older server.
+	FormerNames []string `json:"former_names"`
+	Raw         []byte   `json:"-"`
 }
 
 // TargetStore is one store a mobile app is sold on. PublicBuild is nil until cadre has seen a build there.
@@ -644,11 +644,11 @@ type Unset struct {
 // RenamedApp is an app after its rename: its new Name and the FormerNames that still find it. Raw holds the response
 // body as received.
 type RenamedApp struct {
-	Repo        string          `json:"repo"`
-	Platform    string          `json:"platform"`
-	Name        string          `json:"name"`
-	FormerNames []string        `json:"former_names"`
-	Raw         json.RawMessage `json:"-"`
+	Repo        string   `json:"repo"`
+	Platform    string   `json:"platform"`
+	Name        string   `json:"name"`
+	FormerNames []string `json:"former_names"`
+	Raw         []byte   `json:"-"`
 }
 
 // ShowRepository returns the repo and its deploy targets. It returns ErrRepositoryNotFound or ErrUnauthorized
