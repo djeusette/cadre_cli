@@ -40,14 +40,14 @@ in to another organization. The key is named after this computer, as Cadre's
 Keys page lists it.`,
 				flags: []helpRow{
 					{"--org <slug>", "The organization to sign in to; without it, the browser asks"},
-					{"--json", "Print the email and URL as JSON"},
+					{"--json", "Print the email, URL and organization as JSON"},
 				},
 				examples: []string{"cadre login", "cadre login --org colette"},
 			},
 			{
 				name:    "whoami",
-				summary: "Show the server and account you're signed in as",
-				flags:   []helpRow{{"--json", "Print the email and URL as JSON"}},
+				summary: "Show the organization and account you're using",
+				flags:   []helpRow{{"--json", "Print the email, URL and organization as JSON"}},
 			},
 			{
 				name:    "orgs",
@@ -62,9 +62,11 @@ here would use. It needs no sign-in.`,
 				summary: "Remove one login from this computer",
 				forms:   []string{"[--org <slug>]"},
 				about: `Removes one organization's login from ~/.config/cadre/config.json: the one
---org or CADRE_ORG names, else the one a command run here would use. It does not
-call Cadre, so the key stays on the organization's Keys page until it is revoked
-or expires.`,
+--org or CADRE_ORG names, else the one a command run here would use. To find
+that one, it may ask each login's server whether its organization follows this
+folder's repo. Without --org, a login an older cadre saved that can't be updated
+is removed instead. It doesn't revoke the key: the key stays on the
+organization's Keys page until it is revoked or expires.`,
 			},
 			{
 				name:    "status",

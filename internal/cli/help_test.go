@@ -658,8 +658,33 @@ func TestLoginHelpNamesOrgAndNeverURL(t *testing.T) {
 func TestOrgsAndLogoutHelpSayWhatTheyDo(t *testing.T) {
 	srv, _ := helpServer(t)
 	for command, wants := range map[string][]string{
-		"orgs":   {"organization", "server", "email", "(this folder)"},
-		"logout": {"Removes", "the key stays on the organization's Keys page until it is revoked or expires"},
+		"orgs": {"organization", "server", "email", "(this folder)"},
+		"logout": {
+			"Removes", "may ask each login's server whether its organization follows this folder's repo",
+			"It doesn't revoke the key", "the key stays on the organization's Keys page until it is revoked or expires",
+		},
+	} {
+		h := newHarness(t, srv, nil, nil)
+		if code := cli.Run([]string{"help", command}, h.deps); code != 0 {
+			t.Fatalf("%s: code = %d, stderr %q", command, code, h.errb)
+		}
+		for _, want := range wants {
+			if !strings.Contains(squashed(h.out.String()), want) {
+				t.Errorf("%s help doesn't say %q:\n%s", command, want, h.out)
+			}
+		}
+		if strings.Contains(h.out.String(), "does not call Cadre") {
+			t.Errorf("%s help says it does not call Cadre:\n%s", command, h.out)
+		}
+	}
+}
+
+// login's and whoami's help say --json prints the organization, and whoami's that it names the organization.
+func TestLoginAndWhoamiHelpNameTheOrganization(t *testing.T) {
+	srv, _ := helpServer(t)
+	for command, wants := range map[string][]string{
+		"login":  {"Print the email, URL and organization as JSON"},
+		"whoami": {"Show the organization and account you're using", "Print the email, URL and organization as JSON"},
 	} {
 		h := newHarness(t, srv, nil, nil)
 		if code := cli.Run([]string{"help", command}, h.deps); code != 0 {
@@ -689,6 +714,7 @@ func TestReadmeDocumentsLoginsPerOrganization(t *testing.T) {
 		"one login per organization", "usecadre.app", "CADRE_ORG", "CADRE_CONFIG_DIR", "GH_CONFIG_DIR",
 		"--org <slug>", "origin", "CADRE_URL", "cadre login [--org <slug>]", "cadre orgs", "cadre logout",
 		"CADRE_CONFIG_DIR=~/.config/cadre-dev cadre login --url http://www.cadre.localhost:4000",
+		"Shows the organization, its address and the account you're signed in as",
 	} {
 		if !strings.Contains(squashed(readme), want) {
 			t.Errorf("README doesn't say %q", want)
@@ -699,5 +725,11 @@ func TestReadmeDocumentsLoginsPerOrganization(t *testing.T) {
 	}
 	if strings.Contains(readme, "colette-cadre.fly.dev") {
 		t.Errorf("README still names colette-cadre.fly.dev")
+	}
+	if !strings.Contains(readme, "\ntest -z \"$(gofmt -l .)\" && go vet ./... && go test ./...\n") {
+		t.Errorf("README doesn't give the checks command a line of its own")
+	}
+	if n := strings.Count(readme, "\n"); n > 72 {
+		t.Errorf("README has %d lines, want 72 at most", n)
 	}
 }
