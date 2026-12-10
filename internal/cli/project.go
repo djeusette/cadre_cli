@@ -13,30 +13,30 @@ import (
 
 // runProject dispatches `project create <file>`, `pull <slug> [-o <file>]`, `update <file>`,
 // `archive <slug>` and `unarchive <slug>`.
-func runProject(env Env, asJSON bool, args []string) int {
+func runProject(env Env, asJSON bool, org string, args []string) int {
 	if len(args) == 0 {
 		return showHelp(env, []string{"project"})
 	}
 	rest := args[1:]
 	switch args[0] {
 	case "create":
-		return runCommand(env, asJSON, "project create", rest, 1, createProject)
+		return runCommand(env, asJSON, org, "project create", rest, 1, createProject)
 	case "pull":
 		output, rest, ok := takeFlag(rest, "-o")
 		if !ok {
 			return usageError(env, "project pull")
 		}
-		return runCommand(env, asJSON, "project pull", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "project pull", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return pullProject(ctx, s, a[0], output)
 		})
 	case "update":
-		return runCommand(env, asJSON, "project update", rest, 1, updateProject)
+		return runCommand(env, asJSON, org, "project update", rest, 1, updateProject)
 	case "archive":
-		return runCommand(env, asJSON, "project archive", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "project archive", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return archiveProject(ctx, s, a[0], true)
 		})
 	case "unarchive":
-		return runCommand(env, asJSON, "project unarchive", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "project unarchive", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return archiveProject(ctx, s, a[0], false)
 		})
 	default:
@@ -45,9 +45,6 @@ func runProject(env Env, asJSON bool, args []string) int {
 }
 
 func pullProject(ctx context.Context, s *session, slug, output string) int {
-	if !s.requireKey() {
-		return 1
-	}
 	pulled, err := s.client.PullProject(ctx, slug)
 	if errors.Is(err, api.ErrProjectNotFound) {
 		return s.projectNotFound(slug)
@@ -104,10 +101,6 @@ func updateProject(ctx context.Context, s *session, args []string) int {
 		fmt.Fprintf(s.env.Stderr, "%s has no slug.\n", args[0])
 		return 1
 	}
-	if !s.requireKey() {
-		return 1
-	}
-
 	updated, err := s.client.UpdateProject(ctx, file.Slug, body)
 	var changed *api.ProjectChangedError
 	switch {
@@ -132,9 +125,6 @@ func updateProject(ctx context.Context, s *session, args []string) int {
 }
 
 func archiveProject(ctx context.Context, s *session, slug string, archive bool) int {
-	if !s.requireKey() {
-		return 1
-	}
 	call := s.client.UnarchiveProject
 	if archive {
 		call = s.client.ArchiveProject
@@ -171,10 +161,6 @@ func createProject(ctx context.Context, s *session, args []string) int {
 	if !json.Valid(body) {
 		return fail(s.env, fmt.Errorf("%s is not valid JSON", args[0]))
 	}
-	if !s.requireKey() {
-		return 1
-	}
-
 	created, err := s.client.CreateProject(ctx, body)
 	if err != nil {
 		return s.failAPI(err)

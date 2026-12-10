@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "go": {
+      "command": ["ruby", "scripts/go_test_files.rb", "{files}"],
+      "failing_test": "--- FAIL: (\\S+)",
+      "compile_error": "\\[build failed\\]|\\[setup failed\\]",
+      "timeout": 300,
+      "watched": ["internal", "cmd"],
+      "noise": "\\A\\s*(?://.*|\\}|\\)|\\]|)\\s*\\z"
+    }
+  }
+}

@@ -12,7 +12,7 @@ import (
 const msgNotAServiceAccount = "That file isn't a service account's JSON key."
 
 // runGooglePlay dispatches `google-play account add` and `google-play account remove <email>`.
-func runGooglePlay(env Env, asJSON bool, args []string) int {
+func runGooglePlay(env Env, asJSON bool, org string, args []string) int {
 	switch {
 	case len(args) == 0:
 		return showHelp(env, []string{"google-play"})
@@ -24,14 +24,14 @@ func runGooglePlay(env Env, asJSON bool, args []string) int {
 	rest := args[2:]
 	switch args[1] {
 	case "add":
-		return runCommand(env, asJSON, "google-play account add", rest, 0, func(ctx context.Context, s *session, _ []string) int {
+		return runCommand(env, asJSON, org, "google-play account add", rest, 0, func(ctx context.Context, s *session, _ []string) int {
 			return addGooglePlayAccount(ctx, s)
 		})
 	case "remove":
 		if blankArgument(rest) {
 			return usageError(env, "google-play account remove")
 		}
-		return runCommand(env, asJSON, "google-play account remove", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "google-play account remove", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return removeAccount(ctx, s, "google_play", "account", strings.ToLower(strings.TrimSpace(a[0])))
 		})
 	default:
@@ -42,9 +42,6 @@ func runGooglePlay(env Env, asJSON bool, args []string) int {
 // addGooglePlayAccount connects the service account whose JSON key file is read from stdin or at a path asked for.
 // The file is the token as it is, and its client_email is the account's name.
 func addGooglePlayAccount(ctx context.Context, s *session) int {
-	if !s.requireKey() {
-		return 1
-	}
 	key, ok := s.keyFileText("Path to the service account's JSON key: ")
 	if !ok {
 		return 1

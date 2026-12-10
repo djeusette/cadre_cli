@@ -1,6 +1,6 @@
 # cadre CLI
 
-`cadre` is the command-line client for [Cadre](https://colette-cadre.fly.dev), which shows where every milestone stands, on every repo, in deploy order. People and Claude Code (through the `cadre` skill) use it for signing in, registering projects, pulling and pushing milestone specs, connecting Fly orgs and Vercel teams, saying which platform each repo deploys to, and deploying.
+`cadre` is the command-line client for [Cadre](https://www.usecadre.app), which shows where every milestone stands, on every repo, in deploy order. People and Claude Code (through the `cadre` skill) use it for signing in, registering projects, pulling and pushing milestone specs, connecting Fly orgs and Vercel teams, saying which platform each repo deploys to, and deploying.
 
 ## Install
 
@@ -16,7 +16,7 @@ Make sure `~/.local/bin` is on your `PATH`, then run `cadre version`. From 0.5.0
 ## Quick start
 
 ```bash
-cadre login --url https://colette-cadre.fly.dev   # your team's Cadre; approve the code in your browser
+cadre login --org colette   # approve the code in your browser; without --org, the browser asks
 cadre whoami
 cadre project create project.json
 cadre spec pull wish-reminders/2 -o spec.md --json   # note the "version"
@@ -29,8 +29,8 @@ cadre spec push wish-reminders/2 spec.md --base <version>
 
 | Command | What it does |
 | --- | --- |
-| `cadre login --url <url>` | Signs in to the Cadre at `<url>` from the browser, and stores that URL and a personal API key. The key is named after this computer, as Cadre's Keys page lists it. The URL is required |
-| `cadre whoami` | Shows the server and the account you're signed in as |
+| `cadre login [--org <slug>]` | Signs in to an organization on usecadre.app from the browser, and stores its login with a personal API key. The key is named after this computer, as Cadre's Keys page lists it. `cadre orgs` lists your logins, and `(this folder)` marks the one a command run here uses. `cadre logout [--org <slug>]` removes one from this computer; its key stays on the organization's Keys page until it is revoked or expires |
+| `cadre whoami` | Shows the organization, its address and the account you're signed in as |
 | `cadre status [<project>]` | Prints what can deploy now and each active project's current milestone and next step. With a project, prints its milestones, each with its state, its PRs in deploy order and its next step. Both say when a project's design isn't validated. With `--json`, prints the answer as received |
 | `cadre project create <file>` | Registers a project, its milestones and their deploy order, with each milestone's spec and design link and the project's design canvas link when the file has them |
 | `cadre project pull <slug> [-o <file>]` | Prints the project as the file `project update` takes (its `version` and each milestone's `number` included), or writes it to `<file>`. With `--json`, prints the answer as received |
@@ -61,12 +61,12 @@ Add `--json` to any command for machine-readable output.
 
 ## Configuration
 
-`cadre login --url <url>` stores the server URL and the key in `~/.config/cadre/config.json` (mode 0600). Every other command talks to that stored URL and nothing else: there is no default server and no environment override. Before the first login, commands answer `Not signed in. Run cadre login --url <url>.`
+`~/.config/cadre/config.json` (mode 0600) holds one login per organization, on `usecadre.app` or a dev server (see Development). A command uses, in order: `--org <slug>`, `CADRE_ORG`, the only login, the organization of the repo the folder's git `origin` names (each login's server is asked whether its organization follows that repo), else it fails listing yours. `CADRE_CONFIG_DIR` moves the config folder, as `GH_CONFIG_DIR` does for `gh`. `CADRE_URL` is ignored: a command talks to its login's server only.
 
 ## Development
 
+GoReleaser builds releases when a `v*` tag is pushed. The first line runs the checks; the second signs in to a dev server, the only one that needs `--url`, with its own config folder:
 ```bash
-gofmt -l . && go vet ./... && go test ./...
+test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+CADRE_CONFIG_DIR=~/.config/cadre-dev cadre login --url http://www.cadre.localhost:4000
 ```
-
-Releases are built by GoReleaser when a `v*` tag is pushed.

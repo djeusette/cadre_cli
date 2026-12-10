@@ -22,6 +22,8 @@ var (
 	ErrExpired = errors.New("login code expired")
 	// ErrNotFound means the server does not know the login code.
 	ErrNotFound = errors.New("login code not found")
+	// ErrOrganizationNotFound means the server has no organization with the slug a login named.
+	ErrOrganizationNotFound = errors.New("organization not found")
 	// ErrUnauthorized means the API key is missing, expired or revoked.
 	ErrUnauthorized = errors.New("unauthorized")
 	// ErrMilestoneNotFound means no project has the slug, or it has no milestone with the number.
@@ -128,16 +130,25 @@ type Login struct {
 	Interval        int    `json:"interval"`
 }
 
-// Redeemed is an approved login.
-type Redeemed struct {
-	APIKey    string `json:"api_key"`
-	Email     string `json:"email"`
-	ExpiresAt string `json:"expires_at"`
+// Organization is the organization a key is in, and its address.
+type Organization struct {
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+	URL  string `json:"url"`
 }
 
-// Me is the signed-in user.
+// Redeemed is an approved login. Organization is nil when the server names none.
+type Redeemed struct {
+	APIKey       string        `json:"api_key"`
+	Email        string        `json:"email"`
+	ExpiresAt    string        `json:"expires_at"`
+	Organization *Organization `json:"organization"`
+}
+
+// Me is the signed-in user. Organization is nil when the server names none.
 type Me struct {
-	Email string `json:"email"`
+	Email        string        `json:"email"`
+	Organization *Organization `json:"organization"`
 }
 
 // Created is a registered project. Raw holds the response body as received.
@@ -247,11 +258,12 @@ type Client struct {
 	HTTP      *http.Client
 }
 
-// StartLogin begins a device login. name, this computer's, is what the server names the API key after; an empty
-// one sends no body, as older CLIs did.
-func (c *Client) StartLogin(ctx context.Context, name string) (Login, error) {
+// StartLogin begins a device login. name, this computer's, is what the server names the API key after; organization
+// is the slug of the organization the login is for. Each is sent only when it isn't empty; with neither there is no
+// body, as older CLIs sent. It returns ErrOrganizationNotFound when the server has no such organization.
+func (c *Client) StartLogin(ctx context.Context, name, organization string) (Login, error) {
 	var login Login
-	payload, err := loginBody(name)
+	payload, err := loginBody(name, organization)
 	if err != nil {
 		return login, err
 	}
@@ -260,16 +272,35 @@ func (c *Client) StartLogin(ctx context.Context, name string) (Login, error) {
 		return login, err
 	}
 	if status != http.StatusCreated {
-		return login, &StatusError{Status: status}
+		return login, startLoginError(status, body)
 	}
 	return login, c.decode(status, body, &login)
 }
 
-func loginBody(name string) ([]byte, error) {
-	if name == "" {
+func loginBody(name, organization string) ([]byte, error) {
+	fields := map[string]string{}
+	if name != "" {
+		fields["name"] = name
+	}
+	if organization != "" {
+		fields["organization"] = organization
+	}
+	if len(fields) == 0 {
 		return nil, nil
 	}
-	return json.Marshal(map[string]string{"name": name})
+	return json.Marshal(fields)
+}
+
+// startLoginError tells a 404 for an unknown organization from any other status.
+func startLoginError(status int, body []byte) error {
+	var answer struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &answer)
+	if status == http.StatusNotFound && answer.Error == "organization_not_found" {
+		return ErrOrganizationNotFound
+	}
+	return &StatusError{Status: status}
 }
 
 // RedeemLogin exchanges an approved device code for an API key.
@@ -621,6 +652,32 @@ func (c *Client) ShowRepository(ctx context.Context, repo string) (Repository, e
 	}
 	shown.Raw = resp
 	return shown, c.decode(status, resp, &shown)
+}
+
+// RepositoryRef is a repository an organization follows, as GET /api/repositories lists it.
+type RepositoryRef struct {
+	FullName string `json:"full_name"`
+}
+
+// RepositoriesByFullName lists the organization's repositories whose "owner/name" is fullName: one when it follows
+// the repo, none when it doesn't. It returns ErrUnauthorized when the server refuses the key.
+func (c *Client) RepositoriesByFullName(ctx context.Context, fullName string) ([]RepositoryRef, error) {
+	status, body, err := c.do(ctx, http.MethodGet, "/api/repositories?full_name="+url.QueryEscape(fullName), nil)
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case http.StatusOK:
+		var listed struct {
+			Repositories []RepositoryRef `json:"repositories"`
+		}
+		err := c.decode(status, body, &listed)
+		return listed.Repositories, err
+	case http.StatusUnauthorized:
+		return nil, ErrUnauthorized
+	default:
+		return nil, &StatusError{Status: status}
+	}
 }
 
 // Status is what GET /api/status answers: what can deploy now, the names of the apps with nothing to ship or that
@@ -1134,9 +1191,13 @@ func (c *Client) unexpected(status int, err error) error {
 	return fmt.Errorf("unexpected response from %s (status %d): %w", c.BaseURL, status, err)
 }
 
+// httpClient is a copy of HTTP, or a client that waits timeout, that follows no redirect: a 3xx comes back as the
+// answer, so the key in the Authorization header never reaches an address the server points at.
 func (c *Client) httpClient(timeout time.Duration) *http.Client {
+	client := http.Client{Timeout: timeout}
 	if c.HTTP != nil {
-		return c.HTTP
+		client = *c.HTTP
 	}
-	return &http.Client{Timeout: timeout}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
 }

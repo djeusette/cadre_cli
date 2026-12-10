@@ -6,12 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -30,34 +32,90 @@ type harness struct {
 	sleeps  []time.Duration
 }
 
-func newHarness(t *testing.T, srv *httptest.Server, cfg *config.Config) *harness {
+// newHarness runs commands against srv with cfg saved first, when it isn't nil: its server and any login's empty url
+// become srv's. env holds the variables the fake Getenv answers besides XDG_CONFIG_HOME, such as CADRE_CONFIG_DIR or
+// CADRE_ORG.
+func newHarness(t *testing.T, srv *httptest.Server, cfg *config.Config, env map[string]string) *harness {
 	t.Helper()
-	dir := t.TempDir()
-	h := &harness{out: &strings.Builder{}, errb: &strings.Builder{}, cfgPath: filepath.Join(dir, "cadre", "config.json")}
+	vars := map[string]string{"XDG_CONFIG_HOME": t.TempDir()}
+	for k, v := range env {
+		vars[k] = v
+	}
+	getenv := func(k string) string { return vars[k] }
+	cfgPath, err := config.Path(getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{out: &strings.Builder{}, errb: &strings.Builder{}, cfgPath: cfgPath}
 	if cfg != nil {
-		if cfg.URL == "" {
-			cfg.URL = srv.URL
+		if cfg.Server == "" {
+			cfg.Server = srv.URL
+		}
+		for i := range cfg.Logins {
+			if cfg.Logins[i].URL == "" {
+				cfg.Logins[i].URL = srv.URL
+			}
 		}
 		if err := config.Save(h.cfgPath, *cfg); err != nil {
 			t.Fatal(err)
 		}
 	}
 	h.deps = cli.Env{
-		Stdout: h.out,
-		Stderr: h.errb,
-		Getenv: func(k string) string {
-			switch k {
-			case "XDG_CONFIG_HOME":
-				return dir
-			}
-			return ""
-		},
+		Stdout:      h.out,
+		Stderr:      h.errb,
+		Getenv:      getenv,
 		OpenBrowser: func(u string) error { h.opened = append(h.opened, u); return nil },
 		Sleep:       func(d time.Duration) { h.sleeps = append(h.sleeps, d) },
 		HTTP:        srv.Client(),
 		Version:     "1.2.3",
 	}
 	return h
+}
+
+// colette is a config with one login, to the organization colette, with the key cadre_abc. newHarness gives it
+// srv's address.
+func colette() *config.Config {
+	return &config.Config{Logins: []config.Login{{Organization: "colette", APIKey: "cadre_abc", Email: "ada@colette.club"}}}
+}
+
+// msgKeyRefused is what a command says when the server refuses colette's key.
+const msgKeyRefused = "Your key for colette is no longer valid. Run cadre login --org colette, or cadre logout --org colette to drop it.\n"
+
+// hostTransport sends every request to srv, whatever its address, and keeps the address as the Host header, so one
+// httptest.Server can answer www.cadre.test, colette.cadre.test or https://www.usecadre.app. It records each URL.
+type hostTransport struct {
+	srv  *httptest.Server
+	mu   sync.Mutex
+	urls []string
+}
+
+func (h *hostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	h.mu.Lock()
+	h.urls = append(h.urls, req.URL.String())
+	h.mu.Unlock()
+
+	target, err := url.Parse(h.srv.URL)
+	if err != nil {
+		return nil, err
+	}
+	out := req.Clone(req.Context())
+	if out.Host == "" {
+		out.Host = req.URL.Host
+	}
+	out.URL.Scheme, out.URL.Host = target.Scheme, target.Host
+	return h.srv.Client().Transport.RoundTrip(out)
+}
+
+func hostClient(srv *httptest.Server) *http.Client {
+	return &http.Client{Transport: &hostTransport{srv: srv}}
+}
+
+// requested lists the URLs a hostClient was asked for, in order.
+func requested(c *http.Client) []string {
+	h := c.Transport.(*hostTransport)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.urls)
 }
 
 func (h *harness) load(t *testing.T) config.Config {
@@ -74,58 +132,107 @@ func writeJSON(w http.ResponseWriter, status int, body string) {
 	io.WriteString(w, body)
 }
 
-func loginServer(t *testing.T, expiresIn int, redeem func(n int, w http.ResponseWriter)) (*httptest.Server, *int32) {
-	t.Helper()
-	return loginServerWithURI(t, expiresIn, func(base string) string { return base + "/cli/authorize?code=ABCD-EFGH" }, redeem)
+// signIn is a fake Cadre that answers cadre login on any address, through hostClient. A start, whose body it keeps,
+// answers a code whose verification URI uriFor makes from the start's own https address; redeem answers each poll,
+// numbered from 1; me, when set, answers GET /api/me.
+type signIn struct {
+	*fakeCadre
+	polls  int32
+	me     func(w http.ResponseWriter)
+	mu     sync.Mutex
+	starts []string
 }
 
-func loginServerWithURI(t *testing.T, expiresIn int, uriFor func(base string) string, redeem func(n int, w http.ResponseWriter)) (*httptest.Server, *int32) {
+func newSignIn(t *testing.T, expiresIn int, uriFor func(base string) string, redeem func(n int, w http.ResponseWriter)) *signIn {
 	t.Helper()
-	var polls int32
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/cli/logins":
-			writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+uriFor(srv.URL)+`","expires_in":`+strconv.Itoa(expiresIn)+`,"interval":2}`)
-		case "/api/cli/logins/redeem":
-			redeem(int(atomic.AddInt32(&polls, 1)), w)
+	s := &signIn{}
+	s.fakeCadre = newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/cli/logins":
+			body, _ := io.ReadAll(r.Body)
+			s.mu.Lock()
+			s.starts = append(s.starts, string(body))
+			s.mu.Unlock()
+			writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+uriFor("https://"+r.Host)+
+				`","expires_in":`+strconv.Itoa(expiresIn)+`,"interval":2}`)
+		case r.URL.Path == "/api/cli/logins/redeem":
+			redeem(int(atomic.AddInt32(&s.polls, 1)), w)
+		case r.URL.Path == "/api/me" && s.me != nil:
+			s.me(w)
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &polls
+	})
+	return s
 }
 
-func expiredCopy(url string) string {
-	return "The code expired. Run cadre login --url " + url + " again."
+// loginServer is a signIn whose code page is on the start's own address.
+func loginServer(t *testing.T, expiresIn int, redeem func(n int, w http.ResponseWriter)) *signIn {
+	t.Helper()
+	return newSignIn(t, expiresIn, onCodePage, redeem)
 }
+
+func onCodePage(base string) string { return base + "/cli/authorize?code=ABCD-EFGH" }
+
+// startBodies lists the bodies of the starts s got, in order.
+func (s *signIn) startBodies() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.starts)
+}
+
+// approved is redeem's answer for a key, cadre_new, in the organization slug, named name, at url.
+func approved(slug, name, url string) string {
+	return `{"api_key":"cadre_new","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z",` +
+		`"organization":{"slug":"` + slug + `","name":"` + name + `","url":"` + url + `"}}`
+}
+
+var approvedColette = approved("colette", "Colette", "https://colette.usecadre.app")
+
+func answering(body string) func(int, http.ResponseWriter) {
+	return func(_ int, w http.ResponseWriter) { writeJSON(w, 200, body) }
+}
+
+// usecadre is a config on https://www.usecadre.app with a login to each organization slugs names, keyed cadre_<slug>.
+func usecadre(slugs ...string) *config.Config {
+	cfg := &config.Config{Server: "https://www.usecadre.app"}
+	for _, slug := range slugs {
+		cfg.Logins = append(cfg.Logins, config.Login{Organization: slug, URL: "https://" + slug + ".usecadre.app", APIKey: "cadre_" + slug, Email: "ada@" + slug + ".test"})
+	}
+	return cfg
+}
+
+const (
+	wwwCodePage   = "https://www.usecadre.app/cli/authorize?code=ABCD-EFGH"
+	wwwCodeLines  = "Opening " + wwwCodePage + " in your browser.\nCheck that the page shows this code: ABCD-EFGH\n"
+	msgExpired    = "The code expired. Run cadre login again.\n"
+	signedInAsAda = "Signed in to Colette (colette.usecadre.app) as ada@colette.club.\n"
+)
 
 func TestLoginSavesKeyAfterApproval(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(n int, w http.ResponseWriter) {
+	s := loginServer(t, 600, func(n int, w http.ResponseWriter) {
 		if n < 3 {
 			writeJSON(w, 202, `{"status":"pending"}`)
 			return
 		}
-		writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z"}`)
+		writeJSON(w, 200, approvedColette)
 	})
-	h := newHarness(t, srv, nil)
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	uri := srv.URL + "/cli/authorize?code=ABCD-EFGH"
-	want := "Opening " + uri + " in your browser.\nCheck that the page shows this code: ABCD-EFGH\nSigned in as ada@colette.club.\n"
-	if h.out.String() != want {
+	if want := wwwCodeLines + signedInAsAda; h.out.String() != want {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
-	if len(h.opened) != 1 || h.opened[0] != uri {
+	if len(h.opened) != 1 || h.opened[0] != wwwCodePage {
 		t.Errorf("opened = %v", h.opened)
 	}
-	if got := h.load(t); got != (config.Config{URL: srv.URL, APIKey: "cadre_abc", Email: "ada@colette.club"}) {
+	want := []config.Login{{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
 		t.Errorf("config = %+v", got)
 	}
-	if strings.Contains(h.out.String()+h.errb.String(), "cadre_abc") {
+	if strings.Contains(h.out.String()+h.errb.String(), "cadre_new") {
 		t.Error("key was printed")
 	}
 	if len(h.sleeps) != 3 || h.sleeps[0] != 2*time.Second {
@@ -146,29 +253,492 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 	}
 }
 
-func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
-	approve := func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"k","email":"ada@colette.club","expires_at":"x"}`)
+func TestLoginDefaultsToWww(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
+	want := []string{"https://www.usecadre.app/api/cli/logins", "https://www.usecadre.app/api/cli/logins/redeem"}
+	if got := requested(h.deps.HTTP); !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+	if got := h.load(t).Server; got != "https://www.usecadre.app" {
+		t.Errorf("server = %q", got)
+	}
+}
+
+func TestLoginPrintsJSON(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"--json", "login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := `{"email":"ada@colette.club","url":"https://colette.usecadre.app","organization":{"slug":"colette","name":"Colette"}}` + "\n"
+	if h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	if h.errb.String() != wwwCodeLines {
+		t.Errorf("stderr = %q, want %q", h.errb, wwwCodeLines)
+	}
+}
+
+func TestLoginWithOrgSendsIt(t *testing.T) {
+	for _, args := range [][]string{
+		{"login", "--org", "colette"},
+		{"--org=colette", "login"},
+		{"login", "--org", "colette", "--url", "https://www.usecadre.app"},
+	} {
+		s := loginServer(t, 600, answering(approvedColette))
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+
+		if code := cli.Run(args, h.deps); code != 0 {
+			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
+		}
+		if got := s.startBodies(); !slices.Equal(got, []string{`{"organization":"colette"}`}) {
+			t.Errorf("%q: starts = %q", args, got)
+		}
+	}
+
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if got := s.startBodies(); !slices.Equal(got, []string{""}) {
+		t.Errorf("without --org: starts = %q, want one with no body", got)
+	}
+}
+
+func TestLoginRefusesAnOrgOutOfShape(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login", "--org", "Colette"}, h.deps); code != 2 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "--org must be an organization's address name, such as colette.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := s.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+}
+
+func TestLoginAddsALoginAndKeepsTheOthers(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "https://northwind.usecadre.app")))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette"), nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := wwwCodeLines + "Signed in to Northwind (northwind.usecadre.app) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	want := []config.Login{
+		usecadre("colette").Logins[0],
+		{Organization: "northwind", URL: "https://northwind.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+	}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+	for _, v := range s.all() {
+		if v.auth != "" {
+			t.Errorf("%s%s got Authorization %q", v.host, v.path, v.auth)
+		}
+	}
+}
+
+func TestLoginToTheSameOrganizationReplacesIt(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"login", "--org", "colette"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{
+		{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+		usecadre("northwind").Logins[0],
+	}
+	if got := h.load(t); !slices.Equal(got.Logins, want) {
+		t.Errorf("logins = %+v, want %+v", got.Logins, want)
+	}
+}
+
+func TestLoginWithURLToAnotherServerReplacesTheListAndSaysSo(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.test")))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"login", "--url", "http://www.cadre.test"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := "This replaces your logins to https://www.usecadre.app.\n" +
+		"Opening https://www.cadre.test/cli/authorize?code=ABCD-EFGH in your browser.\n" +
+		"Check that the page shows this code: ABCD-EFGH\n" +
+		"Signed in to Colette (colette.cadre.test) as ada@colette.club.\n"
+	if h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	logins := []config.Login{{Organization: "colette", URL: "http://colette.cadre.test", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "http://www.cadre.test" || !slices.Equal(got.Logins, logins) {
+		t.Errorf("config = %+v", got)
+	}
+
+	s = loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.test")))
+	h = pickHarness(t, s.fakeCadre, &config.Config{Server: "https://www.usecadre.app"}, nil)
+	if code := cli.Run([]string{"login", "--url", "http://www.cadre.test"}, h.deps); code != 0 {
+		t.Fatalf("no logins: code = %d, stderr %q", code, h.errb)
+	}
+	if strings.Contains(h.out.String(), "This replaces") {
+		t.Errorf("no logins: stdout = %q, want no replace line", h.out)
+	}
+}
+
+func TestLoginJSONSaysItReplacesTheListOnStderr(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.test")))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"login", "--json", "--url", "http://www.cadre.test"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if !strings.Contains(h.errb.String(), "This replaces your logins to https://www.usecadre.app.\n") {
+		t.Errorf("stderr = %q, want the replace line", h.errb)
+	}
+	if strings.Contains(h.out.String(), "This replaces") || !json.Valid([]byte(h.out.String())) {
+		t.Errorf("stdout = %q, want only JSON", h.out)
+	}
+}
+
+func TestLoginWithAnOrganizationsURLKeepsTheOtherLogins(t *testing.T) {
+	for _, args := range [][]string{
+		{"login", "--url", "https://colette.usecadre.app"},
+		{"login", "--url=https://Colette.usecadre.app/"},
+		{"login", "--org", "colette", "--url", "https://colette.usecadre.app"},
+	} {
+		s := loginServer(t, 600, answering(approvedColette))
+		h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+
+		if code := cli.Run(args, h.deps); code != 0 {
+			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
+		}
+		if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != "https://www.usecadre.app/api/cli/logins" {
+			t.Errorf("%q: requests = %v, want a start on www", args, got)
+		}
+		if got := s.startBodies(); !slices.Equal(got, []string{`{"organization":"colette"}`}) {
+			t.Errorf("%q: starts = %q", args, got)
+		}
+		want := []config.Login{
+			usecadre("northwind").Logins[0],
+			{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+		}
+		if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+			t.Errorf("%q: config = %+v", args, got)
+		}
+		if h.out.String() != wwwCodeLines+signedInAsAda {
+			t.Errorf("%q: stdout = %q", args, h.out)
+		}
+	}
+}
+
+func TestLoginWithAnOrganizationsURLKeepsItsPort(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.localhost:4000")))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login", "--url", "http://colette.cadre.localhost:4000"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != "http://www.cadre.localhost:4000/api/cli/logins" {
+		t.Errorf("requests = %v, want a start on www with the port", got)
+	}
+	want := []config.Login{{Organization: "colette", URL: "http://colette.cadre.localhost:4000", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "http://www.cadre.localhost:4000" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+}
+
+func TestLoginReadsTheStoredServerWrittenAnotherWayAsTheSame(t *testing.T) {
+	for _, address := range []string{"HTTPS://WWW.usecadre.app", "https://www.usecadre.app:443", "https://www.usecadre.app/", "https://www.usecadre.app:"} {
+		t.Run(address, func(t *testing.T) {
+			s := loginServer(t, 600, answering(approvedColette))
+			h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+
+			if code := cli.Run([]string{"login", "--url", address}, h.deps); code != 0 {
+				t.Fatalf("code = %d, stderr %q", code, h.errb)
+			}
+			if h.out.String() != wwwCodeLines+signedInAsAda {
+				t.Errorf("stdout = %q, want no replace line", h.out)
+			}
+			if len(h.opened) != 1 || h.opened[0] != wwwCodePage {
+				t.Errorf("opened = %v, want %s", h.opened, wwwCodePage)
+			}
+			want := []config.Login{
+				usecadre("northwind").Logins[0],
+				{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+			}
+			if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+				t.Errorf("config = %+v", got)
+			}
+		})
+	}
+}
+
+func TestLoginRefusesAnOrgTheURLContradicts(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind", "--url", "https://colette.usecadre.app"}, h.deps); code != 2 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "--org northwind and --url https://colette.usecadre.app name different organizations.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := s.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+	if _, err := os.Stat(h.cfgPath); !os.IsNotExist(err) {
+		t.Error("config written")
+	}
+}
+
+func TestLoginKeepsAnAddressThatNamesNoOrganization(t *testing.T) {
+	for _, c := range []struct{ address, server string }{
+		{"http://127.0.0.1:4000", "http://127.0.0.1:4000"},
+		{"http://localhost:4000", "http://localhost:4000"},
+		{"https://www.cadre.test", "https://www.cadre.test"},
+		{"https://a--b.cadre.test", "https://a--b.cadre.test"},
+		{"https://usecadre.app", "https://www.usecadre.app"},
+		{"https://UseCadre.App/", "https://www.usecadre.app"},
+		{"http://cadre.localhost:4000", "http://www.cadre.localhost:4000"},
+	} {
+		s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+
+		cli.Run([]string{"login", "--url", c.address}, h.deps)
+		if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != c.server+"/api/cli/logins" {
+			t.Errorf("%s: requests = %v, want a start on %s", c.address, got, c.server)
+		}
+		if got := s.startBodies(); !slices.Equal(got, []string{""}) {
+			t.Errorf("%s: starts = %q, want one naming no organization", c.address, got)
+		}
+	}
+}
+
+func TestLoginWithoutURLUsesTheStoredServer(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "http://northwind.cadre.test")))
+	h := pickHarness(t, s.fakeCadre, withLogins("colette"), nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != "http://www.cadre.test/api/cli/logins" {
+		t.Errorf("requests = %v, want a start on the stored server", got)
+	}
+	want := []config.Login{orgLogin("colette"), {Organization: "northwind", URL: "http://northwind.cadre.test", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "http://www.cadre.test" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+}
+
+// legacyHarness is a harness on s whose config file holds a single login to colette, keyed cadre_old, as older CLIs
+// saved it.
+func legacyHarness(t *testing.T, s *signIn) *harness {
+	t.Helper()
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+	writeConfig(t, h, `{"url":"https://colette.usecadre.app","api_key":"cadre_old","email":"ada@colette.club"}`)
+	return h
+}
+
+func TestLoginKeepsALegacyLogin(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "https://northwind.usecadre.app")))
+	s.me = func(w http.ResponseWriter) {
+		writeJSON(w, 200, `{"email":"ada@colette.club","organization":{"slug":"colette","name":"Colette","url":"https://colette.usecadre.app"}}`)
+	}
+	h := legacyHarness(t, s)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{
+		{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_old", Email: "ada@colette.club"},
+		{Organization: "northwind", URL: "https://northwind.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+	}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+	if strings.Contains(h.out.String(), "This replaces") {
+		t.Errorf("stdout = %q, want no replace line", h.out)
+	}
+}
+
+func TestLoginAfterARefusedLegacyLogin(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "https://northwind.usecadre.app")))
+	s.me = func(w http.ResponseWriter) { writeJSON(w, 401, `{"error":"unauthorized"}`) }
+	h := legacyHarness(t, s)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{{Organization: "northwind", URL: "https://northwind.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+}
+
+func TestLoginStopsWhenALegacyLoginCantBeUpdated(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	s.me = func(w http.ResponseWriter) { writeJSON(w, 500, `{}`) }
+	h := legacyHarness(t, s)
+	before := readConfig(t, h)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Could not reach https://colette.usecadre.app to update your login: "; !strings.HasPrefix(h.errb.String(), want) ||
+		!strings.HasSuffix(h.errb.String(), ".\n"+msgRemoveLegacy) {
+		t.Errorf("stderr = %q, want %q… then %q", h.errb, want, msgRemoveLegacy)
+	}
+	if got := readConfig(t, h); string(got) != string(before) {
+		t.Errorf("config = %s, want it unchanged", got)
+	}
+	if got := s.startBodies(); len(got) != 0 {
+		t.Errorf("starts = %q, want none", got)
+	}
+}
+
+func TestLoginKeepsALoginAddedWhileItWaited(t *testing.T) {
+	var h *harness
+	s := loginServer(t, 600, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			if err := config.Save(h.cfgPath, *usecadre("northwind")); err != nil {
+				t.Error(err)
+			}
+			writeJSON(w, 202, `{"status":"pending"}`)
+			return
+		}
+		writeJSON(w, 200, approvedColette)
+	})
+	h = pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{
+		usecadre("northwind").Logins[0],
+		{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+	}
+	if got := h.load(t); !slices.Equal(got.Logins, want) {
+		t.Errorf("logins = %+v, want %+v", got.Logins, want)
+	}
+}
+
+func TestLoginRefusesAnAddressOffTheBase(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "https://colette.evil.test")))
+	h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+	before := readConfig(t, h)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "https://www.usecadre.app answered an address outside usecadre.app: https://colette.evil.test. Nothing was saved.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := readConfig(t, h); string(got) != string(before) {
+		t.Errorf("config = %s, want it unchanged", got)
+	}
+	if strings.Contains(h.out.String(), "Signed in") {
+		t.Errorf("stdout = %q", h.out)
+	}
+}
+
+func TestLoginRefusesAnAnswerWithNoOrganization(t *testing.T) {
+	s := loginServer(t, 600, answering(`{"api_key":"cadre_new","email":"ada@colette.club","expires_at":"x"}`))
+	h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+	before := readConfig(t, h)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "https://www.usecadre.app didn't say which organization this key is for. Nothing was saved.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := readConfig(t, h); string(got) != string(before) {
+		t.Errorf("config = %s, want it unchanged", got)
+	}
+}
+
+func TestLoginUnknownOrganization(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 404, `{"error":"organization_not_found"}`) })
+	h := pickHarness(t, f, nil, nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "No organization northwind at https://www.usecadre.app.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if len(h.opened) != 0 || h.out.Len() != 0 {
+		t.Errorf("opened = %v, stdout = %q", h.opened, h.out)
+	}
+	if _, err := os.Stat(h.cfgPath); !os.IsNotExist(err) {
+		t.Error("config written")
+	}
+}
+
+func TestLoginPrintsNoControlCharacters(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/cli/logins":
+			writeJSON(w, 201, `{"user_code":"AB\u001b[2JCD","device_code":"dev","verification_uri":"https://www.usecadre.app/cli/authorize?code=\u001b[2J","expires_in":600,"interval":2}`)
+		default:
+			writeJSON(w, 200, `{"api_key":"cadre_new","email":"ada‮@colette.club","expires_at":"x",`+
+				`"organization":{"slug":"colette","name":"Co\u001b]0;pwned\u0007lette","url":"https://colette.usecadre.app"}}`)
+		}
+	})
+	h := pickHarness(t, f, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	printed := h.out.String() + h.errb.String()
+	if strings.ContainsAny(printed, "\x1b\a‮") {
+		t.Errorf("printed control characters: stdout %q, stderr %q", h.out, h.errb)
+	}
+	for _, line := range []string{
+		"Opening https://www.usecadre.app/cli/authorize?code=[2J in your browser.\n",
+		"Check that the page shows this code: AB[2JCD\n",
+		"Signed in to Co]0;pwnedlette (colette.usecadre.app) as ada@colette.club.\n",
+	} {
+		if !strings.Contains(h.out.String(), line) {
+			t.Errorf("stdout = %q, want it to contain %q", h.out, line)
+		}
+	}
+	if want := "Not opening an unexpected URL: https://www.usecadre.app/cli/authorize?code=[2J\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
 	tests := []struct {
 		name     string
 		uriFor   func(base string) string
 		wantOpen bool
 	}{
-		{"base host", func(b string) string { return b + "/cli/authorize?code=ABCD-EFGH" }, true},
+		{"base host", onCodePage, true},
 		{"file scheme", func(string) string { return "file:///etc/passwd" }, false},
-		{"custom scheme", func(b string) string { return "vscode://" + strings.TrimPrefix(b, "http://") }, false},
-		{"other host", func(string) string { return "http://evil.example/cli/authorize" }, false},
-		{"other port", func(string) string { return "http://127.0.0.1:1/cli/authorize" }, false},
-		{"userinfo", func(b string) string { return "http://user:pw@" + strings.TrimPrefix(b, "http://") + "/x" }, false},
+		{"custom scheme", func(b string) string { return "vscode://" + strings.TrimPrefix(b, "https://") }, false},
+		{"other host", func(string) string { return "https://evil.example/cli/authorize" }, false},
+		{"other port", func(b string) string { return b + ":1/cli/authorize" }, false},
+		{"userinfo", func(b string) string { return "https://user:pw@" + strings.TrimPrefix(b, "https://") + "/x" }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv, _ := loginServerWithURI(t, 600, tt.uriFor, approve)
-			h := newHarness(t, srv, nil)
-			uri := tt.uriFor(srv.URL)
+			s := newSignIn(t, 600, tt.uriFor, answering(approvedColette))
+			h := pickHarness(t, s.fakeCadre, nil, nil)
+			uri := tt.uriFor("https://www.usecadre.app")
 
-			if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+			if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 				t.Fatalf("code = %d, stderr %q", code, h.errb)
 			}
 			if !strings.Contains(h.out.String(), "Opening "+uri+" in your browser.") {
@@ -191,60 +761,80 @@ func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
 }
 
 func TestLoginRejectsAnswerWithoutKey(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"","email":"ada@colette.club","expires_at":"x"}`)
-	})
-	h := newHarness(t, srv, nil)
+	s := loginServer(t, 600, answering(`{"api_key":"","email":"ada@colette.club","expires_at":"x",`+
+		`"organization":{"slug":"colette","name":"Colette","url":"https://colette.usecadre.app"}}`))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if strings.Contains(h.out.String(), "Signed in") || h.load(t).APIKey != "" {
+	if strings.Contains(h.out.String(), "Signed in") || len(h.load(t).Logins) != 0 {
 		t.Errorf("stdout = %q, config = %+v", h.out, h.load(t))
 	}
 }
 
-func TestLoginExpired(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
-	h := newHarness(t, srv, nil)
+func TestLoginNamesAnOrganizationWithNoNameByItsSlug(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "", "https://colette.usecadre.app")))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
-		t.Fatalf("code = %d", code)
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
-		t.Errorf("stderr = %q", h.errb)
+	if want := wwwCodeLines + "Signed in to colette (colette.usecadre.app) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
-	if h.load(t).APIKey != "" {
-		t.Error("config was written")
+}
+
+func TestLoginExpired(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"login"}, msgExpired},
+		{[]string{"login", "--org", "colette"}, "The code expired. Run cadre login --org colette again.\n"},
+		{[]string{"login", "--url", "https://colette.usecadre.app"}, "The code expired. Run cadre login --org colette again.\n"},
+	} {
+		s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+
+		if code := cli.Run(c.args, h.deps); code != 1 {
+			t.Fatalf("%q: code = %d", c.args, code)
+		}
+		if h.errb.String() != c.want {
+			t.Errorf("%q: stderr = %q, want %q", c.args, h.errb, c.want)
+		}
+		if len(h.load(t).Logins) != 0 {
+			t.Errorf("%q: config was written", c.args)
+		}
 	}
 }
 
 func TestLoginNotFoundMeansExpired(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 404, `{"error":"not_found"}`) })
-	h := newHarness(t, srv, nil)
+	s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 404, `{"error":"not_found"}`) })
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 || !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 || h.errb.String() != msgExpired {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
 
 func TestLoginStopsAtExpiresIn(t *testing.T) {
-	srv, polls := loginServer(t, 4, func(_ int, w http.ResponseWriter) { writeJSON(w, 202, `{"status":"pending"}`) })
-	h := newHarness(t, srv, nil)
+	s := loginServer(t, 4, func(_ int, w http.ResponseWriter) { writeJSON(w, 202, `{"status":"pending"}`) })
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if *polls != 2 {
-		t.Errorf("polls = %d, want 2", *polls)
+	if n := atomic.LoadInt32(&s.polls); n != 2 {
+		t.Errorf("polls = %d, want 2", n)
 	}
-	if !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
+	if h.errb.String() != msgExpired {
 		t.Errorf("stderr = %q", h.errb)
 	}
 }
 
 func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
-	srv, polls := loginServer(t, 600, func(n int, w http.ResponseWriter) {
+	s := loginServer(t, 600, func(n int, w http.ResponseWriter) {
 		switch n {
 		case 1:
 			w.Header().Set("Retry-After", "5")
@@ -252,16 +842,16 @@ func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
 		case 2:
 			writeJSON(w, 429, `{"error":"rate_limited"}`)
 		default:
-			writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"x"}`)
+			writeJSON(w, 200, approvedColette)
 		}
 	})
-	h := newHarness(t, srv, nil)
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if *polls != 3 {
-		t.Errorf("polls = %d, want 3", *polls)
+	if n := atomic.LoadInt32(&s.polls); n != 3 {
+		t.Errorf("polls = %d, want 3", n)
 	}
 	if want := []time.Duration{2 * time.Second, 5 * time.Second, 2 * time.Second}; !slices.Equal(h.sleeps, want) {
 		t.Errorf("sleeps = %v, want %v", h.sleeps, want)
@@ -269,7 +859,7 @@ func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
 	for _, line := range []string{
 		"Too many requests from this address. Checking again in 5s.\n",
 		"Too many requests from this address. Checking again in 2s.\n",
-		"Signed in as ada@colette.club.\n",
+		signedInAsAda,
 	} {
 		if !strings.Contains(h.out.String(), line) {
 			t.Errorf("stdout = %q, want it to contain %q", h.out, line)
@@ -278,50 +868,47 @@ func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
 }
 
 func TestLoginRateLimitedUntilTheCodeExpires(t *testing.T) {
-	srv, polls := loginServer(t, 10, func(_ int, w http.ResponseWriter) {
+	s := loginServer(t, 10, func(_ int, w http.ResponseWriter) {
 		w.Header().Set("Retry-After", "4")
 		writeJSON(w, 429, `{"error":"rate_limited"}`)
 	})
-	h := newHarness(t, srv, nil)
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if *polls != 3 {
-		t.Errorf("polls = %d, want 3", *polls)
+	if n := atomic.LoadInt32(&s.polls); n != 3 {
+		t.Errorf("polls = %d, want 3", n)
 	}
 	if want := []time.Duration{2 * time.Second, 4 * time.Second, 4 * time.Second}; !slices.Equal(h.sleeps, want) {
 		t.Errorf("sleeps = %v, want %v", h.sleeps, want)
 	}
-	if !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
+	if !strings.HasSuffix(h.errb.String(), msgExpired) {
 		t.Errorf("stderr = %q", h.errb)
 	}
 }
 
 func TestLoginStartRateLimited(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, 429, `{"error":"rate_limited"}`)
-	}))
-	t.Cleanup(srv.Close)
-	h := newHarness(t, srv, nil)
+	})
+	h := pickHarness(t, f, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if want := "Too many requests to " + srv.URL + " from this address. Try again in 30s.\n"; h.errb.String() != want {
+	if want := "Too many requests to https://www.usecadre.app from this address. Try again in 30s.\n"; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
 }
 
 func TestLoginWhenBrowserFails(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"k","email":"ada@colette.club","expires_at":"x"}`)
-	})
-	h := newHarness(t, srv, nil)
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 	h.deps.OpenBrowser = func(string) error { return io.ErrClosedPipe }
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
 	if !strings.Contains(h.out.String(), "/cli/authorize?code=ABCD-EFGH") {
@@ -346,40 +933,78 @@ func meServer(t *testing.T, status int, body string) *httptest.Server {
 
 func TestWhoami(t *testing.T) {
 	srv := meServer(t, 200, `{"email":"ada@colette.club"}`)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc", Email: "old@x"})
+	h := newHarness(t, srv, colette(), nil)
+	host := strings.TrimPrefix(srv.URL, "http://")
 
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if want := "Signed in to " + srv.URL + " as ada@colette.club.\n"; h.out.String() != want {
+	if want := "Signed in to colette (" + host + ") as ada@colette.club.\n"; h.out.String() != want {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"whoami", "--json"}, h.deps); code != 0 {
 		t.Fatalf("code = %d", code)
 	}
-	var got map[string]string
-	if err := json.Unmarshal([]byte(h.out.String()), &got); err != nil || got["email"] != "ada@colette.club" || got["url"] != srv.URL {
-		t.Errorf("json = %q, %v", h.out, err)
+	if want := `{"email":"ada@colette.club","url":"` + srv.URL + `","organization":{"slug":"colette","name":"colette"}}` + "\n"; h.out.String() != want {
+		t.Errorf("json = %q, want %q", h.out, want)
+	}
+}
+
+func TestWhoamiNamesTheOrganization(t *testing.T) {
+	answer := func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, `{"email":"ada@colette.club","organization":{"slug":"colette","name":"Colette","url":"http://colette.cadre.test"}}`)
+	}
+	f := newFakeCadre(t, answer)
+	h := pickHarness(t, f, withLogins("colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Signed in to Colette (colette.cadre.test) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+
+	f = newFakeCadre(t, answer)
+	h = pickHarness(t, f, withLogins("colette"), nil)
+	if code := cli.Run([]string{"whoami", "--json"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := `{"email":"ada@colette.club","url":"http://colette.cadre.test","organization":{"slug":"colette","name":"Colette"}}` + "\n"; h.out.String() != want {
+		t.Errorf("json = %q, want %q", h.out, want)
+	}
+}
+
+func TestWhoamiNamesAnOrganizationWithNoNameByItsSlug(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, `{"email":"ada@colette.club","organization":{"slug":"colette","name":"","url":"http://colette.cadre.test"}}`)
+	})
+	h := pickHarness(t, f, withLogins("colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Signed in to colette (colette.cadre.test) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 }
 
 func TestWhoamiNotSignedIn(t *testing.T) {
 	srv := meServer(t, 200, `{}`)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if !strings.Contains(h.errb.String(), "Not signed in. Run cadre login --url <url>.") {
+	if !strings.Contains(h.errb.String(), "Not signed in. Run cadre login.") {
 		t.Errorf("stderr = %q", h.errb)
 	}
 }
 
 func TestWhoamiRateLimited(t *testing.T) {
 	srv := meServer(t, 429, `{"error":"rate_limited"}`)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -391,19 +1016,19 @@ func TestWhoamiRateLimited(t *testing.T) {
 
 func TestWhoamiInvalidKey(t *testing.T) {
 	srv := meServer(t, 401, `{"error":"unauthorized"}`)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if !strings.Contains(h.errb.String(), "Your key for "+srv.URL+" is no longer valid. Run cadre login --url "+srv.URL+".") {
+	if !strings.Contains(h.errb.String(), msgKeyRefused) {
 		t.Errorf("stderr = %q", h.errb)
 	}
 }
 
 func TestWhoamiNetworkErrorHidesKey(t *testing.T) {
 	srv := meServer(t, 200, `{}`)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	srv.Close()
 
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
@@ -442,7 +1067,7 @@ func TestProjectCreate(t *testing.T) {
 	resp := `{"slug":"wish-reminders","milestones":2,"url":"https://cadre.example/"}`
 	srv := projectServer(t, 201, resp, &got)
 	file := writeFile(t, " {\"name\": \"Wish\"}\n")
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "create", file}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -454,7 +1079,7 @@ func TestProjectCreate(t *testing.T) {
 		t.Errorf("body = %q", got)
 	}
 
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"--json", "project", "create", file}, h.deps); code != 0 || h.out.String() != resp {
 		t.Errorf("code = %d, stdout = %q", code, h.out)
 	}
@@ -463,7 +1088,7 @@ func TestProjectCreate(t *testing.T) {
 func TestProjectCreateValidation(t *testing.T) {
 	var got string
 	srv := projectServer(t, 422, `{"errors":[{"path":"name","message":"is required"},{"path":"milestones.1.repos.0","message":"is invalid"}]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "create", writeFile(t, "{}")}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -476,7 +1101,7 @@ func TestProjectCreateValidation(t *testing.T) {
 func TestProjectCreateEmptyValidationErrorsFailsGenerically(t *testing.T) {
 	var got string
 	srv := projectServer(t, 422, `{"errors":[]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "create", writeFile(t, "{}")}, h.deps); code != 1 || !strings.Contains(h.errb.String(), "422") {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
@@ -486,7 +1111,7 @@ func TestProjectCreateEmptyValidationErrorsFailsGenerically(t *testing.T) {
 func TestProjectCreateNonJSONResponse(t *testing.T) {
 	var got string
 	srv := projectServer(t, 201, `<html>proxy</html>`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	code := cli.Run([]string{"project", "create", writeFile(t, "{}")}, h.deps)
 	if code != 1 || !strings.Contains(h.errb.String(), "unexpected response from "+srv.URL+" (status 201)") || strings.Contains(h.errb.String(), "cadre_abc") {
@@ -497,10 +1122,10 @@ func TestProjectCreateNonJSONResponse(t *testing.T) {
 func TestProjectCreateInvalidKey(t *testing.T) {
 	var got string
 	srv := projectServer(t, 401, `{"error":"unauthorized"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "create", writeFile(t, "{}")}, h.deps); code != 1 ||
-		!strings.Contains(h.errb.String(), "Your key for "+srv.URL+" is no longer valid. Run cadre login --url "+srv.URL+".") {
+		!strings.Contains(h.errb.String(), msgKeyRefused) {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
@@ -508,10 +1133,10 @@ func TestProjectCreateInvalidKey(t *testing.T) {
 func TestProjectCreateNotSignedIn(t *testing.T) {
 	var got string
 	srv := projectServer(t, 201, `{}`, &got)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 
 	if code := cli.Run([]string{"project", "create", writeFile(t, "{}")}, h.deps); code != 1 ||
-		!strings.Contains(h.errb.String(), "Not signed in. Run cadre login --url <url>.") {
+		!strings.Contains(h.errb.String(), "Not signed in. Run cadre login.") {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
@@ -519,7 +1144,7 @@ func TestProjectCreateNotSignedIn(t *testing.T) {
 func TestProjectCreateMissingFile(t *testing.T) {
 	var got string
 	srv := projectServer(t, 201, `{}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "create", "/nope/missing.json"}, h.deps); code != 1 ||
 		!strings.Contains(h.errb.String(), "/nope/missing.json") {
@@ -530,7 +1155,7 @@ func TestProjectCreateMissingFile(t *testing.T) {
 func TestProjectCreateUsage(t *testing.T) {
 	var got string
 	srv := projectServer(t, 201, `{}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "create"}, h.deps); code != 2 || !strings.Contains(h.errb.String(), "Usage: cadre") {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
@@ -545,7 +1170,7 @@ func TestCommandsUseOnlyTheStoredURL(t *testing.T) {
 	}))
 	t.Cleanup(other.Close)
 	srv := meServer(t, 200, `{"email":"ada@colette.club"}`)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.deps.Getenv = func(k string) string {
 		switch k {
 		case "XDG_CONFIG_HOME":
@@ -556,7 +1181,7 @@ func TestCommandsUseOnlyTheStoredURL(t *testing.T) {
 		return ""
 	}
 
-	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 || h.out.String() != "Signed in to "+srv.URL+" as ada@colette.club.\n" {
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 || h.out.String() != "Signed in to colette ("+strings.TrimPrefix(srv.URL, "http://")+") as ada@colette.club.\n" {
 		t.Errorf("code = %d, stdout %q, stderr %q", code, h.out, h.errb)
 	}
 	if n := atomic.LoadInt32(&otherHits); n != 0 {
@@ -573,8 +1198,8 @@ func TestNotSignedInWithoutAStoredURL(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	for _, args := range [][]string{{"whoami"}, {"project", "create", writeFile(t, "{}")}, {"spec", "push", "wish-reminders/1", writeSpec(t, "x")}} {
-		h := newHarness(t, srv, nil)
-		if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login --url <url>.\n" {
+		h := newHarness(t, srv, nil, nil)
+		if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login.\n" {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
 	}
@@ -591,15 +1216,15 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	for _, args := range [][]string{{"login"}, {"login", "--url"}, {"login", srv.URL}, {"login", "--url", srv.URL, "extra"}} {
-		h := newHarness(t, srv, nil)
+	for _, args := range [][]string{{"login", "--url"}, {"login", srv.URL}, {"login", "--url", srv.URL, "extra"}, {"login", "--url=" + srv.URL, "extra"}} {
+		h := newHarness(t, srv, nil, nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageLogin {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
 	}
-	for _, url := range []string{"", "colette-cadre.fly.dev", "ftp://cadre.example", "https://", "https://user:pw@cadre.example", "https://cadre.example/?a=1", "https://cadre.example/#x"} {
-		h := newHarness(t, srv, nil)
-		want := "--url must be an http:// or https:// URL with a host, such as https://cadre.example.com.\n"
+	for _, url := range []string{"", "colette-cadre.fly.dev", "ftp://cadre.example", "https://", "https://user:pw@cadre.example", "https://cadre.example/?a=1", "https://cadre.example/#x", "https://cadre.example/keys", "https://cadre.example//"} {
+		h := newHarness(t, srv, nil, nil)
+		want := "--url must be an http:// or https:// URL with a host, such as https://www.usecadre.app.\n"
 		if code := cli.Run([]string{"login", "--url=" + url}, h.deps); code != 2 || h.errb.String() != want {
 			t.Errorf("%q: code = %d, stderr %q", url, code, h.errb)
 		}
@@ -613,42 +1238,22 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 }
 
 func TestLoginStoresTheGivenURLWithoutItsTrailingSlash(t *testing.T) {
-	approve := func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"x"}`)
-	}
-	for _, form := range []func(string) []string{
-		func(u string) []string { return []string{"login", "--url", u + "/"} },
-		func(u string) []string { return []string{"login", "--url=" + u} },
-	} {
-		srv, _ := loginServer(t, 600, approve)
-		h := newHarness(t, srv, nil)
-		if code := cli.Run(form(srv.URL), h.deps); code != 0 {
-			t.Fatalf("code = %d, stderr %q", code, h.errb)
+	for _, args := range [][]string{{"login", "--url", "https://www.cadre.test/"}, {"login", "--url=https://www.cadre.test"}} {
+		s := loginServer(t, 600, answering(approved("colette", "Colette", "https://colette.cadre.test")))
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+		if code := cli.Run(args, h.deps); code != 0 {
+			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
-		if got := h.load(t); got.URL != srv.URL {
-			t.Errorf("stored URL = %q, want %q", got.URL, srv.URL)
+		if got := h.load(t); got.Server != "https://www.cadre.test" || len(got.Logins) != 1 || got.Logins[0].URL != "https://colette.cadre.test" {
+			t.Errorf("%q: config = %+v", args, got)
 		}
-	}
-}
-
-func TestLoginOnAnotherServerReplacesTheStoredURL(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(n int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"cadre_new","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z"}`)
-	})
-	h := newHarness(t, srv, &config.Config{URL: "https://issuer.example", APIKey: "cadre_old"})
-
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
-		t.Fatalf("code = %d, stderr %q", code, h.errb)
-	}
-	if got := h.load(t); got != (config.Config{URL: srv.URL, APIKey: "cadre_new", Email: "ada@colette.club"}) {
-		t.Errorf("config = %+v", got)
 	}
 }
 
 func TestProjectCreateRefusesInvalidJSON(t *testing.T) {
 	var got string
 	srv := projectServer(t, 201, `{}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	file := writeFile(t, `{"name": `)
 
 	if code := cli.Run([]string{"project", "create", file}, h.deps); code != 1 ||
@@ -694,7 +1299,7 @@ func TestSpecPush(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 200, pushedBody, &got)
 	spec := "# Wish reminders 2\n\n    indented\n"
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", writeSpec(t, spec)}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -713,7 +1318,7 @@ func TestSpecPush(t *testing.T) {
 func TestSpecPushJSON(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 200, pushedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", writeSpec(t, "x"), "--json"}, h.deps); code != 0 || h.out.String() != pushedBody {
 		t.Errorf("code = %d, stdout = %q, stderr %q", code, h.out, h.errb)
@@ -723,7 +1328,7 @@ func TestSpecPushJSON(t *testing.T) {
 func TestSpecPushNotFound(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 404, `{"error":"not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/9", writeSpec(t, "x")}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -736,7 +1341,7 @@ func TestSpecPushNotFound(t *testing.T) {
 func TestSpecPushValidation(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 422, `{"errors":[{"path":"spec","message":"is required"}]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", writeSpec(t, "x")}, h.deps); code != 1 || h.errb.String() != "spec: is required\n" {
 		t.Errorf("code = %d, stderr = %q", code, h.errb)
@@ -765,7 +1370,7 @@ func TestSpecPushUsage(t *testing.T) {
 		{"spec", "push"},
 	}
 	for _, args := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageSpecPush {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -778,7 +1383,7 @@ func TestSpecPushUsage(t *testing.T) {
 func TestSpecPushMissingFile(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 200, pushedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", "/nope/missing.md"}, h.deps); code != 1 ||
 		!strings.Contains(h.errb.String(), "/nope/missing.md") {
@@ -789,7 +1394,7 @@ func TestSpecPushMissingFile(t *testing.T) {
 func TestSpecPushNotUTF8(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 200, pushedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	file := writeSpec(t, "\xff\xfe")
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", file}, h.deps); code != 1 || h.errb.String() != file+" is not UTF-8 text.\n" {
@@ -803,10 +1408,10 @@ func TestSpecPushNotUTF8(t *testing.T) {
 func TestSpecPushNotSignedIn(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 200, pushedBody, &got)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", writeSpec(t, "x")}, h.deps); code != 1 ||
-		!strings.Contains(h.errb.String(), "Not signed in. Run cadre login --url <url>.") {
+		!strings.Contains(h.errb.String(), "Not signed in. Run cadre login.") {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
@@ -814,10 +1419,10 @@ func TestSpecPushNotSignedIn(t *testing.T) {
 func TestSpecPushInvalidKey(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 401, `{"error":"unauthorized"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", writeSpec(t, "x")}, h.deps); code != 1 ||
-		!strings.Contains(h.errb.String(), "Your key for "+srv.URL+" is no longer valid. Run cadre login --url "+srv.URL+".") {
+		!strings.Contains(h.errb.String(), msgKeyRefused) {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
@@ -842,7 +1447,7 @@ const (
 func TestSpecPullToStdout(t *testing.T) {
 	var got specRequest
 	srv := pullServer(t, 200, pulledBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "pull", "wish-reminders/2"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -859,7 +1464,7 @@ func TestSpecPullToFile(t *testing.T) {
 	for _, flag := range [][]string{{"-o", "OUT"}, {"-o=OUT"}} {
 		var got specRequest
 		srv := pullServer(t, 200, pulledBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		out := filepath.Join(t.TempDir(), "spec.md")
 		args := []string{"spec", "pull", "wish-reminders/2"}
 		for _, f := range flag {
@@ -882,7 +1487,7 @@ func TestSpecPullToFile(t *testing.T) {
 func TestSpecPullReplacesAFile(t *testing.T) {
 	var got specRequest
 	srv := pullServer(t, 200, pulledBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	out := writeSpec(t, "an older, longer text that must not survive")
 
 	if code := cli.Run([]string{"spec", "pull", "wish-reminders/2", "-o", out}, h.deps); code != 0 {
@@ -896,7 +1501,7 @@ func TestSpecPullReplacesAFile(t *testing.T) {
 func TestSpecPullJSON(t *testing.T) {
 	var got specRequest
 	srv := pullServer(t, 200, pulledBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	out := filepath.Join(t.TempDir(), "spec.md")
 
 	if code := cli.Run([]string{"spec", "pull", "wish-reminders/2", "-o", out, "--json"}, h.deps); code != 0 {
@@ -917,7 +1522,7 @@ func TestSpecPullNoSpec(t *testing.T) {
 	for _, extra := range [][]string{nil, {"--json"}} {
 		var got specRequest
 		srv := pullServer(t, 200, noSpecBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		out := filepath.Join(t.TempDir(), "spec.md")
 		args := append([]string{"spec", "pull", "wish-reminders/2", "-o", out}, extra...)
 
@@ -933,7 +1538,7 @@ func TestSpecPullNoSpec(t *testing.T) {
 func TestSpecPullNotFound(t *testing.T) {
 	var got specRequest
 	srv := pullServer(t, 404, `{"error":"not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "pull", "wish-reminders/9"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -962,7 +1567,7 @@ func TestSpecPullUsage(t *testing.T) {
 		{"spec", "pull", "wish-reminders/1", file},
 	}
 	for _, args := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageSpecPull {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -975,10 +1580,10 @@ func TestSpecPullUsage(t *testing.T) {
 func TestSpecPullNotSignedIn(t *testing.T) {
 	var got specRequest
 	srv := pullServer(t, 200, pulledBody, &got)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 
 	if code := cli.Run([]string{"spec", "pull", "wish-reminders/2"}, h.deps); code != 1 ||
-		!strings.Contains(h.errb.String(), "Not signed in. Run cadre login --url <url>.") {
+		!strings.Contains(h.errb.String(), "Not signed in. Run cadre login.") {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
@@ -987,7 +1592,7 @@ func TestSpecPushWithBase(t *testing.T) {
 	for _, flag := range [][]string{{"--base", "v1"}, {"--base=v1"}} {
 		var got specRequest
 		srv := specServer(t, 200, pushedBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		args := append([]string{"spec", "push", "wish-reminders/2", writeSpec(t, "x")}, flag...)
 
 		if code := cli.Run(args, h.deps); code != 0 {
@@ -1002,7 +1607,7 @@ func TestSpecPushWithBase(t *testing.T) {
 func TestSpecPushChanged(t *testing.T) {
 	var got specRequest
 	srv := specServer(t, 409, specChangedJ, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"spec", "push", "wish-reminders/2", writeSpec(t, "x"), "--base", "v1"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1062,7 +1667,7 @@ const (
 func TestProjectPullToStdout(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 200, projectPulledBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "pull", "wish-reminders"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1079,7 +1684,7 @@ func TestProjectPullToFile(t *testing.T) {
 	for _, flag := range [][]string{{"-o", "OUT"}, {"-o=OUT"}} {
 		var got projectRequest
 		srv := projectCallServer(t, 200, projectPulledBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		out := filepath.Join(t.TempDir(), "p.json")
 		args := []string{"project", "pull", "wish-reminders"}
 		for _, f := range flag {
@@ -1102,7 +1707,7 @@ func TestProjectPullToFile(t *testing.T) {
 func TestProjectPullReplacesAFile(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 200, projectPulledBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	out := writeSpec(t, "an older, longer text that must not survive")
 
 	if code := cli.Run([]string{"project", "pull", "wish-reminders", "-o", out}, h.deps); code != 0 {
@@ -1116,7 +1721,7 @@ func TestProjectPullReplacesAFile(t *testing.T) {
 func TestProjectPullJSON(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 200, projectPulledBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	out := filepath.Join(t.TempDir(), "p.json")
 
 	if code := cli.Run([]string{"project", "pull", "wish-reminders", "--json", "-o", out}, h.deps); code != 0 {
@@ -1136,7 +1741,7 @@ func TestProjectPullJSON(t *testing.T) {
 func TestProjectPullNotFound(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 404, `{"error":"not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "pull", "nope"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1149,7 +1754,7 @@ func TestProjectPullNotFound(t *testing.T) {
 func TestProjectUpdate(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 200, projectUpdatedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	file := writeSpec(t, projectFileText)
 
 	if code := cli.Run([]string{"project", "update", file}, h.deps); code != 0 {
@@ -1162,7 +1767,7 @@ func TestProjectUpdate(t *testing.T) {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"project", "update", file, "--json"}, h.deps); code != 0 || h.out.String() != projectUpdatedBody {
 		t.Errorf("--json: code = %d, stdout = %q", code, h.out)
 	}
@@ -1171,7 +1776,7 @@ func TestProjectUpdate(t *testing.T) {
 func TestProjectUpdateChanged(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 409, `{"error":"project_changed","version":5}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "update", writeSpec(t, projectFileText)}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1184,7 +1789,7 @@ func TestProjectUpdateChanged(t *testing.T) {
 func TestProjectUpdateArchived(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 409, `{"error":"project_archived"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "update", writeSpec(t, projectFileText)}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1197,7 +1802,7 @@ func TestProjectUpdateArchived(t *testing.T) {
 func TestProjectUpdateNotFound(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 404, `{"error":"not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "update", writeSpec(t, projectFileText)}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1211,7 +1816,7 @@ func TestProjectUpdateNoSlug(t *testing.T) {
 	for _, content := range []string{`{"name":"x","version":1}`, `{"slug":"","version":1}`} {
 		var got projectRequest
 		srv := projectCallServer(t, 200, projectUpdatedBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		file := writeSpec(t, content)
 
 		if code := cli.Run([]string{"project", "update", file}, h.deps); code != 1 {
@@ -1229,12 +1834,12 @@ func TestProjectUpdateNoSlug(t *testing.T) {
 func TestProjectUpdateUnreadableFile(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 200, projectUpdatedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "update", filepath.Join(t.TempDir(), "missing.json")}, h.deps); code != 1 || got.calls != 0 {
 		t.Errorf("code = %d, calls = %d", code, got.calls)
 	}
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	file := writeSpec(t, "not json")
 	if code := cli.Run([]string{"project", "update", file}, h.deps); code != 1 || got.calls != 0 || h.errb.String() != file+" is not valid JSON\n" {
 		t.Errorf("code = %d, calls = %d, stderr %q", code, got.calls, h.errb)
@@ -1244,7 +1849,7 @@ func TestProjectUpdateUnreadableFile(t *testing.T) {
 func TestProjectUpdateInvalid(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 422, `{"errors":[{"path":"milestones.0.number","message":"is not a milestone of this project"}]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "update", writeSpec(t, projectFileText)}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1257,7 +1862,7 @@ func TestProjectUpdateInvalid(t *testing.T) {
 func TestProjectArchive(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 200, `{"slug":"gift-wrapping","archived":true,"url":"https://cadre.example/projects/gift-wrapping"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "archive", "gift-wrapping"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1274,7 +1879,7 @@ func TestProjectUnarchive(t *testing.T) {
 	var got projectRequest
 	body := `{"slug":"gift-wrapping","archived":false,"url":"https://cadre.example/projects/gift-wrapping"}`
 	srv := projectCallServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"project", "unarchive", "gift-wrapping"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1286,7 +1891,7 @@ func TestProjectUnarchive(t *testing.T) {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"project", "unarchive", "gift-wrapping", "--json"}, h.deps); code != 0 || h.out.String() != body {
 		t.Errorf("--json: code = %d, stdout = %q", code, h.out)
 	}
@@ -1296,7 +1901,7 @@ func TestProjectArchiveNotFound(t *testing.T) {
 	var got projectRequest
 	srv := projectCallServer(t, 404, `{"error":"not_found"}`, &got)
 	for _, verb := range []string{"archive", "unarchive"} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run([]string{"project", verb, "nope"}, h.deps); code != 1 {
 			t.Fatalf("%s: code = %d", verb, code)
 		}
@@ -1327,7 +1932,7 @@ func TestProjectUsage(t *testing.T) {
 		{[]string{"project", "unarchive", "a", "b"}, usageProjectUnarchive},
 	}
 	for _, c := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(c.args, h.deps); code != 2 || h.errb.String() != c.want {
 			t.Errorf("%q: code = %d, stderr %q", c.args, code, h.errb)
 		}
@@ -1368,7 +1973,7 @@ const unlinkedBody = `{"repo":"colette-api","number":418,"url":"https://github.c
 func TestPrLink(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, linkedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"pr", "link", prURL, "wish-reminders/2"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1389,7 +1994,7 @@ const linkedAppBody = `{"repo":"match-day","number":37,"url":"https://github.com
 func TestPrLinkApp(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, linkedAppBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"pr", "link", prURL, "live-scores/2", "--app", "api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1405,7 +2010,7 @@ func TestPrLinkApp(t *testing.T) {
 func TestPrLinkAppJSON(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, linkedAppBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"pr", "link", prURL, "live-scores/2", "--app", "api", "--json"}, h.deps); code != 0 || h.out.String() != linkedAppBody {
 		t.Errorf("code = %d, stdout = %q, stderr %q", code, h.out, h.errb)
@@ -1426,7 +2031,7 @@ func TestPrLinkAppIsAUsageError(t *testing.T) {
 		{"pr", "link", prURL, "live-scores/2", "--app", "a", "--app", "b"},
 	}
 	for _, args := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usagePrLink {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -1439,7 +2044,7 @@ func TestPrLinkAppIsAUsageError(t *testing.T) {
 func TestPrLinkAppRefused(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 422, `{"errors":[{"path":"app","message":"must be lowercase letters, digits, - or _"}]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"pr", "link", prURL, "live-scores/2", "--app", "Web"}, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -1452,7 +2057,7 @@ func TestPrLinkAppRefused(t *testing.T) {
 func TestPrLinkNone(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, unlinkedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"pr", "link", "--none", prURL}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1476,7 +2081,7 @@ func TestPrLinkJSON(t *testing.T) {
 	} {
 		var got linkRequest
 		srv := linkServer(t, 200, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(tc.args, h.deps); code != 0 || h.out.String() != tc.body {
 			t.Errorf("%q: code = %d, stdout = %q, stderr %q", tc.args, code, h.out, h.errb)
@@ -1498,13 +2103,13 @@ func TestPrLinkErrors(t *testing.T) {
 		{502, `{"error":"github_unreachable"}`, func(string) string { return "Cadre couldn't reach GitHub. Try again in a minute.\n" }},
 		{422, `{"errors":[{"path":"url","message":"is in a repo no project names"}]}`, func(string) string { return "url: is in a repo no project names\n" }},
 		{401, `{"error":"unauthorized"}`, func(server string) string {
-			return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+			return msgKeyRefused
 		}},
 	}
 	for _, tc := range cases {
 		var got linkRequest
 		srv := linkServer(t, tc.status, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"pr", "link", prURL, "wish-reminders/9"}, h.deps); code != 1 {
 			t.Errorf("%d %s: code = %d", tc.status, tc.body, code)
@@ -1528,7 +2133,7 @@ func TestPrLinkUsage(t *testing.T) {
 		{"pr", "link", prURL, "wish-reminders/2", "extra"},
 	}
 	for _, args := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usagePrLink {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -1541,9 +2146,9 @@ func TestPrLinkUsage(t *testing.T) {
 func TestPrLinkNotSignedIn(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, linkedBody, &got)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 
-	if code := cli.Run([]string{"pr", "link", prURL, "wish-reminders/2"}, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login --url <url>.\n" {
+	if code := cli.Run([]string{"pr", "link", prURL, "wish-reminders/2"}, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login.\n" {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 	if got.calls != 0 {
@@ -1557,7 +2162,7 @@ func TestRepoSetFly(t *testing.T) {
 	var requests []linkRequest
 	body := `{"repo":"colette-api","platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette"}`
 	srv := severalAppsServer(t, body, flyShow("colette-api-prod"), &requests)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "colette-api-prod"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1579,7 +2184,7 @@ func TestRepoSetFlyConfig(t *testing.T) {
 	var requests []linkRequest
 	body := `{"repo":"colette-api","platform":"fly","settings":{"app":"colette-api-prod","config":"fly.staging.toml"},"tracked":true,"account":"colette"}`
 	srv := severalAppsServer(t, body, flyShow("colette-api-prod"), &requests)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	args := []string{"repo", "set", "colette-api", "--fly-app", "colette-api-prod", "--fly-config", "fly.staging.toml"}
 	if code := cli.Run(args, h.deps); code != 0 {
@@ -1627,7 +2232,7 @@ func TestRepoSetSaysWhatItDeploysWith(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got linkRequest
-			h := newHarness(t, linkServer(t, 200, tc.body, &got), &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, linkServer(t, 200, tc.body, &got), colette(), nil)
 
 			if code := cli.Run(append([]string{"repo", "set", "colette-api"}, tc.args...), h.deps); code != 0 {
 				t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1642,7 +2247,7 @@ func TestRepoSetSaysWhatItDeploysWith(t *testing.T) {
 func TestRepoSetUntrackedPlatform(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-site","platform":"render","settings":{},"tracked":false}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-site", "--platform", "render"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1659,7 +2264,7 @@ func TestRepoSetUntrackedPlatform(t *testing.T) {
 func TestRepoUnset(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-site","platform":"render"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "colette-site", "--platform", "render"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1675,7 +2280,7 @@ func TestRepoUnset(t *testing.T) {
 func TestRepoUnsetDisplaysPlatformLowerCased(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 404, `{"error":"target_not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "colette-site", "--platform", "RENDER"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -1689,7 +2294,7 @@ func TestRepoSetPlatformFlyPointsToItsFlag(t *testing.T) {
 	for _, platform := range []string{"fly", "FLY", "Fly"} {
 		var got linkRequest
 		srv := linkServer(t, 200, repoShowBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"repo", "set", "colette-api", "--platform", platform}, h.deps); code != 1 {
 			t.Errorf("%s: code = %d", platform, code)
@@ -1707,7 +2312,7 @@ func TestRepoShowPrintsAnySettingValue(t *testing.T) {
 	var got linkRequest
 	body := `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[{"platform":"fly","settings":{"app":"colette-api-prod","port":8080},"tracked":true,"account":"colette"}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1720,7 +2325,7 @@ func TestRepoShowPrintsAnySettingValue(t *testing.T) {
 func TestRepoShow(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, repoShowBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1744,7 +2349,7 @@ func TestRepoShowLastDeploy(t *testing.T) {
 		var got linkRequest
 		body := `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[{"platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette"` + tc.lastDeploy + `}]}`
 		srv := linkServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -1759,7 +2364,7 @@ func TestRepoShowSortsSettings(t *testing.T) {
 	var got linkRequest
 	body := `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[{"platform":"fly","settings":{"region":"cdg","app":"colette-api-prod"},"tracked":true}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1772,7 +2377,7 @@ func TestRepoShowSortsSettings(t *testing.T) {
 func TestRepoShowWithoutTargets(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1794,7 +2399,7 @@ func TestRepoJSON(t *testing.T) {
 	} {
 		var got linkRequest
 		srv := linkServer(t, 200, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(tc.args, h.deps); code != 0 || h.out.String() != tc.body {
 			t.Errorf("%q: code = %d, stdout = %q, stderr %q", tc.args, code, h.out, h.errb)
@@ -1825,13 +2430,13 @@ func TestRepoErrors(t *testing.T) {
 			return "settings.config: must be a path inside the repo, such as fly.production.toml\n"
 		}},
 		{show, 401, `{"error":"unauthorized"}`, func(server string) string {
-			return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+			return msgKeyRefused
 		}},
 	}
 	for _, tc := range cases {
 		var got linkRequest
 		srv := linkServer(t, tc.status, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(tc.args, h.deps); code != 1 {
 			t.Errorf("%q %d %s: code = %d", tc.args, tc.status, tc.body, code)
@@ -1867,7 +2472,7 @@ func TestRepoUsage(t *testing.T) {
 		{[]string{"repo", "show", "colette-api", "colette-site"}, usageRepoShow},
 	}
 	for _, c := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(c.args, h.deps); code != 2 || h.errb.String() != c.want {
 			t.Errorf("%q: code = %d, stderr %q", c.args, code, h.errb)
 		}
@@ -1885,9 +2490,9 @@ func TestRepoNotSignedIn(t *testing.T) {
 	} {
 		var got linkRequest
 		srv := linkServer(t, 200, repoShowBody, &got)
-		h := newHarness(t, srv, nil)
+		h := newHarness(t, srv, nil, nil)
 
-		if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login --url <url>.\n" {
+		if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login.\n" {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
 		if got.calls != 0 {
@@ -1899,7 +2504,7 @@ func TestRepoNotSignedIn(t *testing.T) {
 func TestRepoSetWithoutAccountKeepsTheShortLine(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-api","platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":null}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "colette-api-prod"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -1948,7 +2553,7 @@ const addedBody = `{"platform":"fly","name":"acme","apps":4}`
 func TestFlyOrgAddFromAPipe(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, addedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("  fly_secret_token \n")
 
 	if code := cli.Run([]string{"fly", "org", "add", "acme"}, h.deps); code != 0 {
@@ -1968,7 +2573,7 @@ func TestFlyOrgAddFromAPipe(t *testing.T) {
 func TestFlyOrgAddOneApp(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, `{"platform":"fly","name":"acme","apps":1}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("tok")
 
 	if code := cli.Run([]string{"fly", "org", "add", "acme"}, h.deps); code != 0 {
@@ -1983,7 +2588,7 @@ func TestFlyOrgAddAsksOnATerminal(t *testing.T) {
 	var got flyRequest
 	asked := 0
 	srv := flyServer(t, 200, addedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.terminal("typed_token", nil, &asked)
 
 	if code := cli.Run([]string{"fly", "org", "add", "acme"}, h.deps); code != 0 {
@@ -2000,7 +2605,7 @@ func TestFlyOrgAddAsksOnATerminal(t *testing.T) {
 func TestFlyOrgAddJSON(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, addedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("tok")
 
 	if code := cli.Run([]string{"fly", "org", "add", "acme", "--json"}, h.deps); code != 0 || h.out.String() != addedBody {
@@ -2017,7 +2622,7 @@ func TestFlyOrgAddWithoutATokenSendsNothing(t *testing.T) {
 	} {
 		var got flyRequest
 		srv := flyServer(t, 200, addedBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		setup(h)
 
 		if code := cli.Run([]string{"fly", "org", "add", "acme"}, h.deps); code != 1 {
@@ -2035,7 +2640,7 @@ func TestFlyOrgAddWithoutATokenSendsNothing(t *testing.T) {
 func TestFlyOrgAddTokenReadFailureDoesNotEchoTheToken(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, addedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.terminal("fly_secret_token", errors.New("no tty"), nil)
 
 	if code := cli.Run([]string{"fly", "org", "add", "acme"}, h.deps); code != 1 {
@@ -2052,7 +2657,7 @@ func TestFlyOrgAddTokenReadFailureDoesNotEchoTheToken(t *testing.T) {
 func TestFlyOrgRemove(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, `{"platform":"fly","name":"acme"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"fly", "org", "remove", "acme"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2069,7 +2674,7 @@ func TestFlyOrgRemoveJSON(t *testing.T) {
 	var got flyRequest
 	const body = `{"platform":"fly","name":"acme"}`
 	srv := flyServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"fly", "org", "remove", "acme", "--json"}, h.deps); code != 0 || h.out.String() != body {
 		t.Errorf("code = %d, stdout = %q, stderr %q", code, h.out, h.errb)
@@ -2091,7 +2696,7 @@ func TestFlyOrgErrors(t *testing.T) {
 		{add, 502, `{"error":"platform_unreachable","platform":"fly"}`, func(string) string { return "Cadre couldn't reach Fly. Try again in a minute.\n" }},
 		{add, 404, `{"error":"platform_not_found"}`, func(server string) string { return "Fly isn't a platform on " + server + ".\n" }},
 		{add, 401, `{"error":"unauthorized"}`, func(server string) string {
-			return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+			return msgKeyRefused
 		}},
 		{add, 403, `{"error":"forbidden","message":"Only an owner of Colette can do this."}`, func(string) string { return "Only an owner of Colette can do this.\n" }},
 		{remove, 403, `{"error":"forbidden","message":"Only an owner of Colette can do this."}`, func(string) string { return "Only an owner of Colette can do this.\n" }},
@@ -2100,13 +2705,13 @@ func TestFlyOrgErrors(t *testing.T) {
 			return "acme still reads colette-api, colette-web. Unset or move those targets first.\n"
 		}},
 		{remove, 401, `{"error":"unauthorized"}`, func(server string) string {
-			return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+			return msgKeyRefused
 		}},
 	}
 	for _, tc := range cases {
 		var got flyRequest
 		srv := flyServer(t, tc.status, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.pipe("fly_secret_token")
 
 		if code := cli.Run(tc.args, h.deps); code != 1 {
@@ -2136,7 +2741,7 @@ func TestFlyOrgUsage(t *testing.T) {
 	}
 	for _, c := range cases {
 		asked := 0
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.terminal("tok", nil, &asked)
 		if code := cli.Run(c.args, h.deps); code != 2 || h.errb.String() != c.want {
 			t.Errorf("%q: code = %d, stderr %q", c.args, code, h.errb)
@@ -2155,10 +2760,10 @@ func TestFlyOrgNotSignedIn(t *testing.T) {
 		var got flyRequest
 		asked := 0
 		srv := flyServer(t, 200, addedBody, &got)
-		h := newHarness(t, srv, nil)
+		h := newHarness(t, srv, nil, nil)
 		h.terminal("tok", nil, &asked)
 
-		if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login --url <url>.\n" {
+		if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login.\n" {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
 		if got.calls != 0 || asked != 0 {
@@ -2170,7 +2775,7 @@ func TestFlyOrgNotSignedIn(t *testing.T) {
 func TestFlyOrgPrintsTheServersName(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, addedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("tok")
 
 	if code := cli.Run([]string{"fly", "org", "add", "ACME"}, h.deps); code != 0 {
@@ -2181,7 +2786,7 @@ func TestFlyOrgPrintsTheServersName(t *testing.T) {
 	}
 
 	srv = flyServer(t, 200, `{"platform":"fly","name":"acme"}`, &got)
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"fly", "org", "remove", "ACME"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -2194,7 +2799,7 @@ func TestRepoSetSendsStatusURL(t *testing.T) {
 	var got linkRequest
 	body := `{"repo":"colette-api","platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette","status_url":"https://app.test/status"}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	args := []string{"repo", "set", "colette-api", "--fly-app", "colette-api-prod", "--status-url", "https://app.test/status"}
 	if code := cli.Run(args, h.deps); code != 0 {
@@ -2210,7 +2815,7 @@ func TestRepoSetWithoutStatusFlagsLeavesTheKeyOut(t *testing.T) {
 	var got linkRequest
 	body := `{"repo":"colette-api","platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette"}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "colette-api-prod"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2229,7 +2834,7 @@ func TestRepoSetStatusFlagsNeedAnApp(t *testing.T) {
 		{"repo", "set", "colette-api", "--fly-app", "colette-api-prod", "--status-url", "https://app.test/status", "--no-status-url"},
 		append(slices.Clone(vercelSet), "--status-url", "https://site.test/up", "--no-status-url"),
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageRepoSet {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -2242,7 +2847,7 @@ func TestRepoSetStatusFlagsNeedAnApp(t *testing.T) {
 func TestRepoSetVercelSendsStatusURL(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, vercelTargetBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(append(slices.Clone(vercelSet), "--status-url", "https://site.test/up"), h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2262,7 +2867,7 @@ func TestRepoSetNoStatusURLSendsNull(t *testing.T) {
 	} {
 		var got linkRequest
 		srv := linkServer(t, 200, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(tc.args, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -2277,7 +2882,7 @@ func TestRepoSetPrintsTheStatusURLItKept(t *testing.T) {
 	var got linkRequest
 	body := `{"repo":"colette-site","platform":"vercel","name":"linear","settings":{"dir":"apps/linear","project":"prj_1"},"account":"colette-club","tracked":true,"status_url":"https://www.colette.club/","live":"not_checked","not_live_since":null,"status_url_note":null}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2291,7 +2896,7 @@ func TestRepoSetSaysWhyItKeptNoStatusURL(t *testing.T) {
 	var got linkRequest
 	body := `{"repo":"colette-site","platform":"vercel","name":"linear","settings":{"dir":"apps/linear","project":"prj_1"},"account":"colette-club","tracked":true,"status_url":null,"live":null,"not_live_since":null,"status_url_note":"mosh.colette.club answers 302, so pass --status-url"}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2304,7 +2909,7 @@ func TestRepoSetSaysWhyItKeptNoStatusURL(t *testing.T) {
 func TestRepoSetPrintsNoStatusLineWithoutOne(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, vercelTargetBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2317,7 +2922,7 @@ func TestRepoSetPrintsNoStatusLineWithoutOne(t *testing.T) {
 func TestRepoSetShowsAStatusURLRefusal(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 422, `{"errors":[{"path":"status_url","message":"must be an https URL"}]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	args := []string{"repo", "set", "colette-api", "--fly-app", "colette-api-prod", "--status-url", "http://app.test"}
 	if code := cli.Run(args, h.deps); code != 1 || h.errb.String() != "status_url: must be an https URL\n" {
@@ -2336,7 +2941,7 @@ func TestRepoShowPrintsTheStatusURL(t *testing.T) {
 		var got linkRequest
 		body := `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[{"platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette",` + tc.fields + `}]}`
 		srv := linkServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -2356,7 +2961,7 @@ func TestRepoShowPrintsNoStatusLineWithoutAURL(t *testing.T) {
 		var got linkRequest
 		body := `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[{"platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette"` + fields + `}]}`
 		srv := linkServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -2371,7 +2976,7 @@ func TestRepoShowPrintsAStatusURLOnOneLine(t *testing.T) {
 	var got linkRequest
 	body := `{"name":"colette-api","github_full_name":"colette-club/colette-api","targets":[{"platform":"fly","settings":{"app":"colette-api-prod"},"tracked":true,"account":"colette","status_url":"https://app.test/\u001b[2J\nFake: line","live":"live","not_live_since":null}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2390,7 +2995,7 @@ const vercelAddedBody = `{"platform":"vercel","name":"colette-club","apps":5}`
 func TestVercelTeamAdd(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, vercelAddedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("  vercel_secret_token \n")
 
 	if code := cli.Run([]string{"vercel", "team", "add", "colette-club"}, h.deps); code != 0 {
@@ -2408,7 +3013,7 @@ func TestVercelTeamAddAsksOnATerminal(t *testing.T) {
 	var got flyRequest
 	asked := 0
 	srv := flyServer(t, 200, vercelAddedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.terminal("typed_token", nil, &asked)
 
 	if code := cli.Run([]string{"vercel", "team", "add", "colette-club"}, h.deps); code != 0 {
@@ -2422,7 +3027,7 @@ func TestVercelTeamAddAsksOnATerminal(t *testing.T) {
 func TestVercelTeamAddJSON(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, vercelAddedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("tok")
 
 	if code := cli.Run([]string{"vercel", "team", "add", "colette-club", "--json"}, h.deps); code != 0 || h.out.String() != vercelAddedBody {
@@ -2433,7 +3038,7 @@ func TestVercelTeamAddJSON(t *testing.T) {
 func TestVercelTeamAddWithoutATokenSendsNothing(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, vercelAddedBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(" \n")
 
 	if code := cli.Run([]string{"vercel", "team", "add", "colette-club"}, h.deps); code != 1 {
@@ -2448,7 +3053,7 @@ func TestVercelTeamRemove(t *testing.T) {
 	var got flyRequest
 	const body = `{"platform":"vercel","name":"acme"}`
 	srv := flyServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"vercel", "team", "remove", "acme"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2459,7 +3064,7 @@ func TestVercelTeamRemove(t *testing.T) {
 	if got.method != "DELETE" || got.path != "/api/platforms/vercel/accounts/acme" || got.auth != "Bearer cadre_abc" {
 		t.Errorf("request = %+v", got)
 	}
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"vercel", "team", "remove", "acme", "--json"}, h.deps); code != 0 || h.out.String() != body {
 		t.Errorf("json: code = %d, stdout = %q", code, h.out)
 	}
@@ -2486,7 +3091,7 @@ func TestVercelTeamErrors(t *testing.T) {
 	for _, tc := range cases {
 		var got flyRequest
 		srv := flyServer(t, tc.status, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.pipe("vercel_secret_token")
 
 		if code := cli.Run(tc.args, h.deps); code != 1 {
@@ -2510,7 +3115,7 @@ func TestVercelTeamUsage(t *testing.T) {
 		{[]string{"vercel", "team", "remove"}, usageVercelTeamRemove},
 		{[]string{"vercel", "team", "remove", "acme", "extra"}, usageVercelTeamRemove},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.pipe("tok")
 		if code := cli.Run(c.args, h.deps); code != 2 || h.errb.String() != c.want {
 			t.Errorf("%q: code = %d, stderr %q", c.args, code, h.errb)
@@ -2529,7 +3134,7 @@ func TestRepoSetVercelAtTheRepoRoot(t *testing.T) {
 	body := strings.Replace(vercelTargetBody, `"dir":"apps/linear"`, `"dir":"."`, 1)
 	var got linkRequest
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	args := []string{"repo", "set", "colette-agents", "--vercel-project", "prj_1", "--name", "linear", "--vercel-dir", "."}
 	if code := cli.Run(args, h.deps); code != 0 {
@@ -2543,7 +3148,7 @@ func TestRepoSetVercelAtTheRepoRoot(t *testing.T) {
 func TestRepoSetVercel(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, vercelTargetBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2562,7 +3167,7 @@ func TestRepoSetVercelWithoutAnAccount(t *testing.T) {
 	var got linkRequest
 	body := `{"repo":"colette-agents","platform":"vercel","name":"linear","settings":{"dir":"apps/linear","project":"prj_1"},"account":null,"tracked":true}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2575,7 +3180,7 @@ func TestRepoSetVercelWithoutAnAccount(t *testing.T) {
 func TestRepoSetVercelJSON(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, vercelTargetBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(append(slices.Clone(vercelSet), "--json"), h.deps); code != 0 || h.out.String() != vercelTargetBody {
 		t.Errorf("code = %d, stdout = %q", code, h.out)
@@ -2600,7 +3205,7 @@ func TestRepoSetVercelUsage(t *testing.T) {
 		append(slices.Clone(vercelSet), "--fly-config", "fly.toml"),
 	}
 	for _, args := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageRepoSet {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -2614,7 +3219,7 @@ func TestRepoSetPlatformVercelPointsToItsFlags(t *testing.T) {
 	for _, platform := range []string{"vercel", "Vercel", "VERCEL"} {
 		var got linkRequest
 		srv := linkServer(t, 200, vercelTargetBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"repo", "set", "x", "--platform", platform}, h.deps); code != 1 {
 			t.Errorf("%s: code = %d", platform, code)
@@ -2631,7 +3236,7 @@ func TestRepoSetPlatformVercelPointsToItsFlags(t *testing.T) {
 func TestRepoSetVercelNotConnected(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 503, `{"error":"platform_not_connected","platform":"vercel"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -2644,7 +3249,7 @@ func TestRepoSetVercelNotConnected(t *testing.T) {
 func TestRepoUnsetVercel(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-agents","platform":"vercel"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "colette-agents", "--platform", "vercel", "--name", "linear"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2660,7 +3265,7 @@ func TestRepoUnsetVercel(t *testing.T) {
 func TestRepoUnsetVercelNotFound(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 404, `{"error":"target_not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "colette-agents", "--platform", "vercel", "--name", "linear"}, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -2673,7 +3278,7 @@ func TestRepoUnsetVercelNotFound(t *testing.T) {
 func TestRepoUnsetWithoutANameKeepsItsLine(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-site","platform":"render"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "colette-site", "--platform", "render"}, h.deps); code != 0 || got.query != "" {
 		t.Errorf("code = %d, request %+v", code, got)
@@ -2687,7 +3292,7 @@ func TestRepoShowVercelTargets(t *testing.T) {
 		`{"platform":"vercel","name":"linear","settings":{"project":"prj_1","dir":"apps/linear"},"tracked":true,"account":"colette-club","last_deploy":{"commit":"0d97f55aa11bb22cc33dd44ee55ff66aa77bb88c","deployed_at":"2026-11-05T09:00:00Z"}},` +
 		`{"platform":"vercel","name":"docs","settings":{"project":"prj_2","dir":"apps/docs"},"tracked":true,"account":"colette-club","last_deploy":null}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-agents"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2711,7 +3316,7 @@ func TestRepoPrintsNoEscapesFromAVercelTarget(t *testing.T) {
 	}{"set": {vercelSet, set}, "show": {[]string{"repo", "show", "colette-agents"}, show}} {
 		var got linkRequest
 		srv := linkServer(t, 200, tc.body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(tc.args, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -2725,7 +3330,7 @@ func TestRepoPrintsNoEscapesFromAVercelTarget(t *testing.T) {
 func TestRepoSetVercelWithoutDirOrProjectPrintsNoNil(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-agents","platform":"vercel","name":"linear","settings":{},"account":null,"tracked":true}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run(vercelSet, h.deps); code != 0 || strings.Contains(h.out.String(), "nil") || strings.Contains(h.out.String(), "deploys from") {
 		t.Errorf("code = %d, stdout = %q", code, h.out)
@@ -2735,7 +3340,7 @@ func TestRepoSetVercelWithoutDirOrProjectPrintsNoNil(t *testing.T) {
 func TestRepoUnsetVercelWithoutANameIsLeftToTheServer(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"colette-agents","platform":"vercel"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "colette-agents", "--platform", "vercel"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2782,7 +3387,7 @@ func TestRepoSetNamesAFlyApp(t *testing.T) {
 	var got []linkRequest
 	put := `{"repo":"colette-api","platform":"fly","name":"api","settings":{"app":"other-app"},"tracked":true,"account":"colette"}`
 	srv := severalAppsServer(t, put, flyShow("api"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app", "--name", "api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2799,7 +3404,7 @@ func TestRepoSetPrintsAFlyAppsNameOnOneLine(t *testing.T) {
 	var got []linkRequest
 	put := `{"repo":"colette-api","platform":"fly","name":"a\u001b[2Jpi\nFake: line","settings":{"app":"other-app"},"tracked":true,"account":"colette"}`
 	srv := severalAppsServer(t, put, flyShow("api"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app", "--name", "api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2814,7 +3419,7 @@ func TestRepoSetPrintsAFlyAppsNameOnOneLine(t *testing.T) {
 func TestRepoSetSaysItAddedAnApp(t *testing.T) {
 	var got []linkRequest
 	srv := severalAppsServer(t, flyAppPut, flyShow("other-app", "colette-api-prod"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2832,7 +3437,7 @@ func TestRepoSetSaysItAddedAnApp(t *testing.T) {
 func TestRepoSetSaysNothingForTheFirstApp(t *testing.T) {
 	var got []linkRequest
 	srv := severalAppsServer(t, flyAppPut, flyShow("other-app"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2845,7 +3450,7 @@ func TestRepoSetSaysNothingForTheFirstApp(t *testing.T) {
 func TestRepoSetNamedAppReadsNothingBack(t *testing.T) {
 	var got []linkRequest
 	srv := severalAppsServer(t, flyAppPut, flyShow("a", "b"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app", "--name", "b"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2864,7 +3469,7 @@ func TestRepoSetKeepsItsSuccessWhenTheFollowUpReadFails(t *testing.T) {
 		writeJSON(w, 200, flyAppPut)
 	}))
 	t.Cleanup(srv.Close)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2877,7 +3482,7 @@ func TestRepoSetKeepsItsSuccessWhenTheFollowUpReadFails(t *testing.T) {
 func TestRepoSetAddsNothingToItsJSON(t *testing.T) {
 	var got []linkRequest
 	srv := severalAppsServer(t, flyAppPut, flyShow("other-app", "colette-api-prod"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app", "--json"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2890,7 +3495,7 @@ func TestRepoSetAddsNothingToItsJSON(t *testing.T) {
 func TestRepoUnsetByNameAlone(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"kinfield","platform":"fly"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "kinfield", "--name", "kinfield-family"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -2906,7 +3511,7 @@ func TestRepoUnsetByNameAlone(t *testing.T) {
 func TestRepoUnsetNeedsANameOrAPlatform(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "kinfield"}, h.deps); code != 2 || h.errb.String() != usageRepoUnset {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
@@ -2919,7 +3524,7 @@ func TestRepoUnsetNeedsANameOrAPlatform(t *testing.T) {
 func TestRepoUnsetWithNoSuchApp(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 404, `{"error":"target_not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "unset", "kinfield", "--name", "linear"}, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -2944,7 +3549,7 @@ func TestRepoUnsetByNameAnswers(t *testing.T) {
 			func(server string) string { return "No repo kinfield on " + server + ".\n" }},
 		{"a key no longer valid", 401, `{"error":"unauthorized"}`, false, 1, "",
 			func(server string) string {
-				return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+				return msgKeyRefused
 			}},
 		{"--json", 200, `{"repo":"kinfield","platform":"fly"}`, true, 0, `{"repo":"kinfield","platform":"fly"}`,
 			func(string) string { return "" }},
@@ -2952,7 +3557,7 @@ func TestRepoUnsetByNameAnswers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var got linkRequest
 			srv := linkServer(t, tc.status, tc.body, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 			args := []string{"repo", "unset", "kinfield", "--name", "x"}
 			if tc.json {
 				args = append(args, "--json")
@@ -2980,7 +3585,7 @@ func TestRepoShowNamesAnAppWhoseNameDiffers(t *testing.T) {
 		`{"platform":"fly","name":"api","settings":{"app":"colette-api-prod"},"tracked":true},` +
 		`{"platform":"fly","name":"other-app","settings":{"app":"other-app"},"tracked":true}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "colette-api"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3003,7 +3608,7 @@ func flyShowWithVercel(names ...string) string {
 func TestRepoSetCountsEveryAppOfTheRepo(t *testing.T) {
 	var got []linkRequest
 	srv := severalAppsServer(t, flyAppPut, flyShowWithVercel("other-app", "colette-api-prod"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3017,7 +3622,7 @@ func TestRepoSetCountsEveryAppOfTheRepo(t *testing.T) {
 func TestRepoSetSaysNothingForOneFlyAppBesideAVercelApp(t *testing.T) {
 	var got []linkRequest
 	srv := severalAppsServer(t, flyAppPut, flyShowWithVercel("other-app"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3038,7 +3643,7 @@ func TestRepoSetPrintsTheStatusLinesOnOneLine(t *testing.T) {
 		var got linkRequest
 		body := `{"repo":"colette-site","platform":"vercel","name":"linear","settings":{"dir":"apps/linear","project":"prj_1"},"account":"colette-club","tracked":true,` + tc.fields + `}`
 		srv := linkServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(vercelSet, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -3053,7 +3658,7 @@ func TestRepoSetPrintsTheStatusLineAfterTheSeveralAppsLine(t *testing.T) {
 	var got []linkRequest
 	put := `{"repo":"colette-api","platform":"fly","name":"other-app","settings":{"app":"other-app"},"tracked":true,"account":"colette","status_url":"https://app.test/up","status_url_note":null}`
 	srv := severalAppsServer(t, put, flyShow("other-app", "colette-api-prod"), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "colette-api", "--fly-app", "other-app", "--status-url", "https://app.test/up"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3099,7 +3704,7 @@ const storeAdded = `{"platform":"app_store","name":"2X9R4HXF34","apps":3}`
 func TestAppStoreKeyAddFromAPipe(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe("  " + p8Text + "\n")
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2x9r4hxf34", "--issuer", "69a6de70-aaaa"}, h.deps); code != 0 {
@@ -3126,7 +3731,7 @@ func TestAppStoreKeyAddFromAPipe(t *testing.T) {
 func TestAppStoreKeyAddOneApp(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, `{"platform":"app_store","name":"2X9R4HXF34","apps":1}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(p8Text)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "i"}, h.deps); code != 0 || h.out.String() != "Connected the App Store Connect key 2X9R4HXF34: it reads 1 app.\n" {
@@ -3138,7 +3743,7 @@ func TestAppStoreKeyAddAsksForThePath(t *testing.T) {
 	var got flyRequest
 	asked := 0
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.typePath(keyFile(t, p8Text+"\n"), &asked)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 0 {
@@ -3163,7 +3768,7 @@ func TestAppStoreKeyAddExpandsAHomePath(t *testing.T) {
 	}
 	var got flyRequest
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.typePath("~/AuthKey.p8", nil)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 0 || !strings.Contains(got.raw, "MADEUPKEYTEXT") {
@@ -3174,7 +3779,7 @@ func TestAppStoreKeyAddExpandsAHomePath(t *testing.T) {
 func TestAppStoreKeyAddUnreadableFile(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.typePath(filepath.Join(t.TempDir(), "missing.p8"), nil)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 1 {
@@ -3192,7 +3797,7 @@ func TestAppStoreKeyAddWithoutAKeySendsNothing(t *testing.T) {
 	} {
 		var got flyRequest
 		srv := flyServer(t, 200, storeAdded, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		setup(h)
 		if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 1 || got.calls != 0 {
 			t.Errorf("%s: code = %d, calls %d", name, code, got.calls)
@@ -3212,7 +3817,7 @@ func TestAppStoreKeyAddNeedsAnIssuer(t *testing.T) {
 		{"app-store", "key", "add", "2X9R4HXF34", "--issuer"},
 		{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss", "extra"},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.pipe(p8Text)
 		want := "Usage: cadre app-store key add <key-id> --issuer <issuer-id>\nRun cadre help app-store key add for details.\n"
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != want || got.calls != 0 {
@@ -3224,7 +3829,7 @@ func TestAppStoreKeyAddNeedsAnIssuer(t *testing.T) {
 func TestAppStoreKeyAddRefused(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 422, `{"error":"token_refused"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(p8Text)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2x9r4hxf34", "--issuer", "iss"}, h.deps); code != 1 {
@@ -3238,7 +3843,7 @@ func TestAppStoreKeyAddRefused(t *testing.T) {
 func TestAppStoreKeyAddJSON(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(p8Text)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss", "--json"}, h.deps); code != 0 || h.out.String() != storeAdded {
@@ -3249,7 +3854,7 @@ func TestAppStoreKeyAddJSON(t *testing.T) {
 func TestAppStoreKeyRemove(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, `{"platform":"app_store","name":"2X9R4HXF34"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"app-store", "key", "remove", "2x9r4hxf34"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3265,7 +3870,7 @@ func TestAppStoreKeyRemove(t *testing.T) {
 func TestAppStoreKeyRemoveInUse(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 409, `{"error":"account_in_use","repos":["club-mobile","admin-mobile"]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"app-store", "key", "remove", "2X9R4HXF34"}, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -3278,7 +3883,7 @@ func TestAppStoreKeyRemoveInUse(t *testing.T) {
 func TestAppStoreKeyRemoveNotFound(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 404, `{"error":"account_not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"app-store", "key", "remove", "2X9R4HXF34"}, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -3297,7 +3902,7 @@ func TestGooglePlayAccountAdd(t *testing.T) {
 	var got flyRequest
 	asked := 0
 	srv := flyServer(t, 200, playAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.typePath(keyFile(t, serviceJSON), &asked)
 
 	if code := cli.Run([]string{"google-play", "account", "add"}, h.deps); code != 0 {
@@ -3319,7 +3924,7 @@ func TestGooglePlayAccountAdd(t *testing.T) {
 func TestGooglePlayAccountAddFromAPipe(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, playAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(serviceJSON + "\n")
 
 	if code := cli.Run([]string{"google-play", "account", "add"}, h.deps); code != 0 || h.errb.Len() != 0 {
@@ -3339,7 +3944,7 @@ func TestGooglePlayAccountAddNotAKeyFile(t *testing.T) {
 	} {
 		var got flyRequest
 		srv := flyServer(t, 200, playAdded, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.pipe(content)
 
 		if code := cli.Run([]string{"google-play", "account", "add"}, h.deps); code != 1 {
@@ -3354,7 +3959,7 @@ func TestGooglePlayAccountAddNotAKeyFile(t *testing.T) {
 func TestGooglePlayAccountAddRefused(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 422, `{"error":"token_refused"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(serviceJSON)
 
 	if code := cli.Run([]string{"google-play", "account", "add"}, h.deps); code != 1 {
@@ -3368,13 +3973,13 @@ func TestGooglePlayAccountAddRefused(t *testing.T) {
 func TestGooglePlayAccountAddJSONAndUsage(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, playAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(serviceJSON)
 	if code := cli.Run([]string{"google-play", "account", "add", "--json"}, h.deps); code != 0 || h.out.String() != playAdded {
 		t.Errorf("code = %d, stdout = %q, stderr %q", code, h.out, h.errb)
 	}
 
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	want := "Usage: cadre google-play account add\nRun cadre help google-play account add for details.\n"
 	if code := cli.Run([]string{"google-play", "account", "add", playEmail}, h.deps); code != 2 || h.errb.String() != want {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
@@ -3384,7 +3989,7 @@ func TestGooglePlayAccountAddJSONAndUsage(t *testing.T) {
 func TestGooglePlayAccountRemove(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, `{"platform":"google_play","name":"`+playEmail+`"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"google-play", "account", "remove", playEmail}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3400,7 +4005,7 @@ func TestGooglePlayAccountRemove(t *testing.T) {
 func TestGooglePlayAccountRemoveInUse(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 409, `{"error":"account_in_use","repos":["club-mobile"]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"google-play", "account", "remove", playEmail}, h.deps); code != 1 {
 		t.Errorf("code = %d", code)
@@ -3420,7 +4025,7 @@ const (
 func TestRepoSetMobileApp(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, mobileBoth, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	args := []string{"repo", "set", "club-mobile", "--app-store-app", "6443635924", "--play-package", "club.colette.club"}
 	if code := cli.Run(args, h.deps); code != 0 {
@@ -3441,7 +4046,7 @@ func TestRepoSetMobileApp(t *testing.T) {
 func TestRepoSetMobileAppOneStore(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, mobileOneStore, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "club-mobile", "--app-store-app", "6443635924"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3458,7 +4063,7 @@ func TestRepoSetMobileAppOneStore(t *testing.T) {
 func TestRepoSetMobileAppWithName(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, mobileOneStore, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "club-mobile", "--play-package", "club.colette.club", "--name", "club"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3483,7 +4088,7 @@ func TestRepoSetMobileAppRefusesAStatusURL(t *testing.T) {
 		{"repo", "set", "x", "--app-store-app"},
 	}
 	for _, args := range cases {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageRepoSet {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
@@ -3497,7 +4102,7 @@ func TestRepoSetPlatformMobileHasItsOwnFlags(t *testing.T) {
 	for _, platform := range []string{"mobile", "Mobile", "MOBILE"} {
 		var got linkRequest
 		srv := linkServer(t, 200, mobileBoth, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"repo", "set", "club-mobile", "--platform", platform}, h.deps); code != 1 {
 			t.Errorf("%s: code = %d", platform, code)
@@ -3514,7 +4119,7 @@ func TestRepoSetPlatformMobileHasItsOwnFlags(t *testing.T) {
 func TestRepoSetMobileAppNobodyReadsIt(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 422, `{"errors":[{"path":"settings.app_store_app","message":"no App Store key reads app 6443635924"}]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "club-mobile", "--app-store-app", "6443635924"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -3530,7 +4135,7 @@ func TestRepoShowMobileApp(t *testing.T) {
 		`{"platform":"mobile","name":"club-mobile","settings":{"app_store_app":"6443635924","play_package":"club.colette.club"},"tracked":false,"account":null,"stores":[` +
 		appStoreStore + `,` + googlePlayPlay + `]}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "club-mobile"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3549,7 +4154,7 @@ func TestRepoShowMobileAppBuildWithNoVersion(t *testing.T) {
 	store := `{"store":"google_play","label":"Google Play","app":"club.colette.club","account":"cadre-reader@colette.iam.gserviceaccount.com","public_build":{"version":null,"build_number":6185,"since":"2026-11-02T10:05:00+01:00"}}`
 	body := `{"name":"club-mobile","github_full_name":"colette-club/club-mobile","targets":[{"platform":"mobile","name":"club-mobile","settings":{},"tracked":false,"account":null,"stores":[` + store + `]}]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "club-mobile"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3563,7 +4168,7 @@ func TestRepoShowMobileAppJSON(t *testing.T) {
 	var got linkRequest
 	body := `{"name":"club-mobile","github_full_name":"colette-club/club-mobile","targets":[` + mobileBoth + `]}`
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "show", "club-mobile", "--json"}, h.deps); code != 0 || h.out.String() != body {
 		t.Errorf("code = %d, stdout = %q", code, h.out)
@@ -3588,7 +4193,7 @@ func TestMobileAccountsBlankArgumentIsUsage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var got flyRequest
 			srv := flyServer(t, 200, `{}`, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 			h.pipe(p8Text)
 
 			if code := cli.Run(tc.args, h.deps); code != 2 {
@@ -3604,7 +4209,7 @@ func TestMobileAccountsBlankArgumentIsUsage(t *testing.T) {
 func TestRepoSetMobileAppListingNoStore(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, `{"repo":"club-mobile","platform":"mobile","name":"club-mobile","settings":{},"tracked":false,"account":null,"stores":[]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"repo", "set", "club-mobile", "--app-store-app", "6443635924"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -3628,13 +4233,13 @@ func TestGooglePlayAccountRemoveFailures(t *testing.T) {
 			return "Cadre couldn't reach Google Play. Try again in a minute.\n"
 		}},
 		"signed out": {401, `{"error":"unauthorized"}`, func(server string) string {
-			return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+			return msgKeyRefused
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got flyRequest
 			srv := flyServer(t, tc.status, tc.body, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 
 			if code := cli.Run([]string{"google-play", "account", "remove", playEmail}, h.deps); code != 1 {
 				t.Errorf("code = %d", code)
@@ -3659,7 +4264,7 @@ func TestMobileAccountsWhenCadreCannotBeReached(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var got flyRequest
 			srv := flyServer(t, 200, `{}`, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 			h.pipe(tc.stdin)
 			srv.Close()
 
@@ -3684,14 +4289,14 @@ func TestMobileAccountsNotSignedIn(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var got flyRequest
 			srv := flyServer(t, 200, storeAdded, &got)
-			h := newHarness(t, srv, nil)
+			h := newHarness(t, srv, nil, nil)
 			asked := 0
 			h.typePath(keyFile(t, p8Text), &asked)
 
 			if code := cli.Run(args, h.deps); code != 1 {
 				t.Errorf("code = %d", code)
 			}
-			if h.errb.String() != "Not signed in. Run cadre login --url <url>.\n" || asked != 0 || got.calls != 0 {
+			if h.errb.String() != "Not signed in. Run cadre login.\n" || asked != 0 || got.calls != 0 {
 				t.Errorf("stderr = %q, asked %d, calls %d", h.errb, asked, got.calls)
 			}
 		})
@@ -3710,7 +4315,7 @@ func TestMobileAccountsUnknownSubcommand(t *testing.T) {
 		{[]string{"google-play", "key", "add"}, "cadre google-play has no key command.\nRun cadre help google-play to see its commands.\n"},
 		{[]string{"google-play", "account", "ad"}, "cadre google-play account has no ad command.\nDid you mean cadre google-play account add?\nRun cadre help google-play account to see its commands.\n"},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(tc.args, h.deps); code != 2 || h.errb.String() != tc.want || got.calls != 0 {
 			t.Errorf("%q: code = %d, stderr %q, calls %d", tc.args, code, h.errb, got.calls)
 		}
@@ -3742,7 +4347,7 @@ func TestMobileAccountsKeyPathProblems(t *testing.T) {
 			t.Setenv("HOME", tc.home)
 			var got flyRequest
 			srv := flyServer(t, 200, storeAdded, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 			h.typePath("", nil)
 			h.deps.ReadPath = tc.read
 
@@ -3761,7 +4366,7 @@ const msgNoPathText = "No path given. Type the path of the key file when asked, 
 func TestGooglePlayAccountAddWithoutAKeySendsNothing(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, playAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.pipe(" \n")
 
 	if code := cli.Run([]string{"google-play", "account", "add"}, h.deps); code != 1 || got.calls != 0 {
@@ -3799,7 +4404,7 @@ func TestAppStoreKeyAddUnderstandsADraggedOrQuotedPath(t *testing.T) {
 	for name, typed := range typedForms(path) {
 		var got flyRequest
 		srv := flyServer(t, 200, storeAdded, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.typePath(typed, nil)
 
 		if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 0 {
@@ -3817,7 +4422,7 @@ func TestGooglePlayAccountAddUnderstandsADraggedOrQuotedPath(t *testing.T) {
 	for name, typed := range typedForms(path) {
 		var got flyRequest
 		srv := flyServer(t, 200, playAdded, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.typePath(typed, nil)
 
 		if code := cli.Run([]string{"google-play", "account", "add"}, h.deps); code != 0 {
@@ -3840,7 +4445,7 @@ func TestAKeyPathWithABackslashInsideQuotesIsKept(t *testing.T) {
 	}
 	var got flyRequest
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.typePath("'"+path+"'", nil)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 0 || !strings.Contains(got.raw, "MADEUPKEYTEXT") {
@@ -3851,7 +4456,7 @@ func TestAKeyPathWithABackslashInsideQuotesIsKept(t *testing.T) {
 func TestAKeyPathEndingInABackslashIsKeptAsTyped(t *testing.T) {
 	var got flyRequest
 	srv := flyServer(t, 200, storeAdded, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 	h.typePath(`/no/such/folder\`, nil)
 
 	if code := cli.Run([]string{"app-store", "key", "add", "2X9R4HXF34", "--issuer", "iss"}, h.deps); code != 1 {
@@ -3878,7 +4483,7 @@ func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}, nil
 }
 
-const msgHTTPS = "Cadre sends a key or a token over https only. Sign in to an https address first: cadre login --url https://<your cadre>.\n"
+const msgHTTPS = "Cadre sends a key or a token over https only. Sign in to an https address first.\n"
 
 // credentialCommands are the four commands that send a key or a token, each with a body the server would accept.
 var credentialCommands = []struct {
@@ -3920,7 +4525,7 @@ func TestCredentialsAreSentOverHTTPSOrToALoopbackOnly(t *testing.T) {
 		for _, url := range refused {
 			for _, asJSON := range []bool{false, true} {
 				rt := &recordingTransport{body: c.reply}
-				h := newHarness(t, httptest.NewServer(http.NotFoundHandler()), &config.Config{URL: url, APIKey: "cadre_abc"})
+				h := newHarness(t, httptest.NewServer(http.NotFoundHandler()), &config.Config{Logins: []config.Login{{Organization: "colette", URL: url, APIKey: "cadre_abc"}}}, nil)
 				h.deps.HTTP = &http.Client{Transport: rt}
 				h.pipe(c.input)
 				args := c.args
@@ -3941,7 +4546,7 @@ func TestCredentialsAreSentOverHTTPSOrToALoopbackOnly(t *testing.T) {
 		}
 		for _, url := range sent {
 			rt := &recordingTransport{body: c.reply}
-			h := newHarness(t, httptest.NewServer(http.NotFoundHandler()), &config.Config{URL: url, APIKey: "cadre_abc"})
+			h := newHarness(t, httptest.NewServer(http.NotFoundHandler()), &config.Config{Logins: []config.Login{{Organization: "colette", URL: url, APIKey: "cadre_abc"}}}, nil)
 			h.deps.HTTP = &http.Client{Transport: rt}
 			h.pipe(c.input)
 
@@ -3963,7 +4568,7 @@ func TestRemovingAnAccountNeedsNoHTTPS(t *testing.T) {
 		"google-play": {"google-play", "account", "remove", playEmail},
 	} {
 		rt := &recordingTransport{body: `{"platform":"fly","name":"x","apps":0}`}
-		h := newHarness(t, httptest.NewServer(http.NotFoundHandler()), &config.Config{URL: "http://cadre.example.com", APIKey: "cadre_abc"})
+		h := newHarness(t, httptest.NewServer(http.NotFoundHandler()), &config.Config{Logins: []config.Login{{Organization: "colette", URL: "http://cadre.example.com", APIKey: "cadre_abc"}}}, nil)
 		h.deps.HTTP = &http.Client{Transport: rt}
 
 		if code := cli.Run(args, h.deps); code != 0 || len(rt.urls) != 1 || strings.Contains(h.errb.String(), "https") {
@@ -3996,7 +4601,7 @@ func TestRepoShowMobileAppBuildCommit(t *testing.T) {
 			store := `{"store":"google_play","label":"Google Play","app":"a","account":"k","public_build":` + tc.build + `}`
 			body := `{"name":"club-mobile","github_full_name":"colette-club/club-mobile","targets":[{"platform":"mobile","name":"club-mobile","settings":{},"tracked":false,"account":null,"stores":[` + store + `]}]}`
 			srv := linkServer(t, 200, body, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 
 			if code := cli.Run([]string{"repo", "show", "club-mobile"}, h.deps); code != 0 {
 				t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -4089,7 +4694,7 @@ func TestLinkSendsTheMainCheckout(t *testing.T) {
 
 	var got linkRequest
 	srv := linkServer(t, 200, checkoutBody(clone), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"link"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -4158,7 +4763,7 @@ func TestLinkSaysWhenTheCheckoutHasNoSkillsTable(t *testing.T) {
 			t.Chdir(clone)
 			var got linkRequest
 			srv := linkServer(t, 200, checkoutBody(clone), &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 
 			if code := cli.Run([]string{"link"}, h.deps); code != 0 {
 				t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -4179,7 +4784,7 @@ func TestLinkReadsTheMainCheckoutsAGENTSmd(t *testing.T) {
 	t.Chdir(worktree)
 	var got linkRequest
 	srv := linkServer(t, 200, checkoutBody(clone), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"link"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -4204,7 +4809,7 @@ func TestLinkJSON(t *testing.T) {
 	body := checkoutBody(clone)
 	var got linkRequest
 	srv := linkServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"link", "--json"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -4216,7 +4821,7 @@ func TestLinkJSON(t *testing.T) {
 
 func TestLinkErrors(t *testing.T) {
 	unauthorized := func(server string) string {
-		return "Your key for " + server + " is no longer valid. Run cadre login --url " + server + ".\n"
+		return msgKeyRefused
 	}
 	notACheckout := func(string) string {
 		return "This folder isn't a checkout with an origin. Run cadre link in one.\n"
@@ -4257,7 +4862,7 @@ func TestLinkErrors(t *testing.T) {
 			}
 			var got linkRequest
 			srv := linkServer(t, tc.status, tc.body, &got)
-			h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+			h := newHarness(t, srv, colette(), nil)
 
 			if code := cli.Run([]string{"link"}, h.deps); code != 1 {
 				t.Errorf("code = %d", code)
@@ -4280,9 +4885,9 @@ func TestLinkNotSignedIn(t *testing.T) {
 	t.Chdir(clone)
 	var got linkRequest
 	srv := linkServer(t, 200, checkoutBody(clone), &got)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 
-	if code := cli.Run([]string{"link"}, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login --url <url>.\n" {
+	if code := cli.Run([]string{"link"}, h.deps); code != 1 || h.errb.String() != "Not signed in. Run cadre login.\n" {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 	if got.calls != 0 {
@@ -4295,7 +4900,7 @@ func TestLinkTakesNoArguments(t *testing.T) {
 	t.Chdir(clone)
 	var got linkRequest
 	srv := linkServer(t, 200, checkoutBody(clone), &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"link", "extra"}, h.deps); code != 2 || h.errb.String() != usageLink {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
@@ -4315,27 +4920,15 @@ func TestLoginNamesTheKeyAfterThisComputer(t *testing.T) {
 		"no hostname":   {nil, ""},
 		"a failed read": {func() (string, error) { return "half-read", errors.New("no name") }, ""},
 	} {
-		var got string
-		var srv *httptest.Server
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/cli/logins":
-				b, _ := io.ReadAll(r.Body)
-				got = string(b)
-				writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+srv.URL+`/cli/authorize?code=ABCD-EFGH","expires_in":600,"interval":2}`)
-			case "/api/cli/logins/redeem":
-				writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z"}`)
-			}
-		}))
-		h := newHarness(t, srv, nil)
+		s := loginServer(t, 600, answering(approvedColette))
+		h := pickHarness(t, s.fakeCadre, nil, nil)
 		h.deps.Hostname = c.hostname
 
-		if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+		if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", label, code, h.errb)
 		}
-		if got != c.want {
-			t.Errorf("%s: body = %q, want %q", label, got, c.want)
+		if got := s.startBodies(); !slices.Equal(got, []string{c.want}) {
+			t.Errorf("%s: starts = %q, want %q", label, got, c.want)
 		}
-		srv.Close()
 	}
 }

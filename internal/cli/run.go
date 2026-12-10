@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -28,6 +29,12 @@ type Env struct {
 // Run executes the command in args and returns the exit code: 0 ok, 1 failure, 2 usage error.
 func Run(args []string, env Env) int {
 	args, asJSON := splitBoolFlag(args, "--json")
+	org, rest, orgOK := takeFlag(args, "--org")
+	if orgOK {
+		args = rest
+	} else {
+		args = withoutOrg(args)
+	}
 	args, wantsHelp := helpRequest(args)
 	if wantsHelp || len(args) == 0 {
 		return showHelp(env, args)
@@ -37,37 +44,63 @@ func Run(args []string, env Env) int {
 	case "version":
 		fmt.Fprintf(env.Stdout, "cadre %s\n", env.Version)
 		return 0
-	case "login":
-		return runLogin(env, asJSON, args[1:])
-	case "whoami":
-		return runCommand(env, asJSON, "whoami", args[1:], 0, whoami)
-	case "status":
-		return runStatus(env, asJSON, args[1:])
-	case "project":
-		return runProject(env, asJSON, args[1:])
-	case "spec":
-		return runSpec(env, asJSON, args[1:])
-	case "pr":
-		return runPr(env, asJSON, args[1:])
-	case "repo":
-		return runRepo(env, asJSON, args[1:])
-	case "fly":
-		return runFly(env, asJSON, args[1:])
-	case "vercel":
-		return runVercel(env, asJSON, args[1:])
-	case "app-store":
-		return runAppStore(env, asJSON, args[1:])
-	case "google-play":
-		return runGooglePlay(env, asJSON, args[1:])
-	case "link":
-		return runCommand(env, asJSON, "link", args[1:], 0, runCheckoutLink)
-	case "deploy":
-		return runDeploy(env, asJSON, args[1:])
 	case "upgrade":
 		return runUpgrade(env, asJSON, args[1:])
+	}
+	if !orgOK {
+		return failPick(env, badOrg("--org"))
+	}
+
+	switch args[0] {
+	case "login":
+		return runLogin(env, asJSON, org, args[1:])
+	case "whoami":
+		return runCommand(env, asJSON, org, "whoami", args[1:], 0, whoami)
+	case "orgs":
+		return runOrgs(env, asJSON, org, args[1:])
+	case "logout":
+		return runLogout(env, org, args[1:])
+	case "status":
+		return runStatus(env, asJSON, org, args[1:])
+	case "project":
+		return runProject(env, asJSON, org, args[1:])
+	case "spec":
+		return runSpec(env, asJSON, org, args[1:])
+	case "pr":
+		return runPr(env, asJSON, org, args[1:])
+	case "repo":
+		return runRepo(env, asJSON, org, args[1:])
+	case "fly":
+		return runFly(env, asJSON, org, args[1:])
+	case "vercel":
+		return runVercel(env, asJSON, org, args[1:])
+	case "app-store":
+		return runAppStore(env, asJSON, org, args[1:])
+	case "google-play":
+		return runGooglePlay(env, asJSON, org, args[1:])
+	case "link":
+		return runCommand(env, asJSON, org, "link", args[1:], 0, runCheckoutLink)
+	case "deploy":
+		return runDeploy(env, asJSON, org, args[1:])
 	default:
 		return unknownCommand(env, "", args[0])
 	}
+}
+
+// withoutOrg removes every --org, with its value when it has one, from args, for the commands that ignore a --org
+// takeFlag refused.
+func withoutOrg(args []string) []string {
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--org" && i+1 < len(args) && flagValue(args[i+1]):
+			i++
+		case args[i] == "--org" || strings.HasPrefix(args[i], "--org="):
+		default:
+			rest = append(rest, args[i])
+		}
+	}
+	return rest
 }
 
 // splitBoolFlag removes the boolean flag name, such as the global --json, from args wherever it appears,

@@ -18,7 +18,6 @@ import (
 	"testing/iotest"
 
 	"github.com/djeusette/cadre_cli/internal/cli"
-	"github.com/djeusette/cadre_cli/internal/config"
 )
 
 // What each refusal prints on stderr.
@@ -155,7 +154,7 @@ func newDeployRig(t *testing.T) *deployRig {
 	r.isolate()
 	r.makeClone()
 	r.startServer()
-	r.h = newHarness(t, r.srv, &config.Config{APIKey: "cadre_abc"})
+	r.h = newHarness(t, r.srv, colette(), nil)
 	r.h.deps.Stdin = strings.NewReader("")
 	t.Chdir(r.clone)
 	return r
@@ -1326,9 +1325,9 @@ func TestDeployJSON(t *testing.T) {
 
 func TestDeployNotSignedIn(t *testing.T) {
 	r := newDeployRig(t)
-	r.h = newHarness(t, r.srv, nil)
+	r.h = newHarness(t, r.srv, nil, nil)
 
-	r.assertRefused(r.deploy(), "Not signed in. Run cadre login --url <url>.\n")
+	r.assertRefused(r.deploy(), "Not signed in. Run cadre login.\n")
 }
 
 // A repo with two Fly apps, as kinfield has. The server lists kinfield-family first, so a pick by name shows.

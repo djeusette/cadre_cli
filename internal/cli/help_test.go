@@ -11,12 +11,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/djeusette/cadre_cli/internal/cli"
-	"github.com/djeusette/cadre_cli/internal/config"
 )
 
 // What a wrong call of each command prints on stderr: that command's usage, and no other.
 const (
-	usageLogin            = "Usage: cadre login --url <url>\nRun cadre help login for details.\n"
+	usageLogin            = "Usage: cadre login [--org <slug>]\nRun cadre help login for details.\n"
 	usageWhoami           = "Usage: cadre whoami\nRun cadre help whoami for details.\n"
 	usageStatus           = "Usage: cadre status [<project>]\nRun cadre help status for details.\n"
 	usageProjectCreate    = "Usage: cadre project create <file>\nRun cadre help project create for details.\n"
@@ -42,7 +41,7 @@ const (
 // everyCommand and everyGroup are listed by hand, so a page that goes missing fails here.
 var (
 	everyCommand = []string{
-		"login", "whoami", "status",
+		"login", "whoami", "orgs", "logout", "status",
 		"project create", "project pull", "project update", "project archive", "project unarchive",
 		"spec pull", "spec push", "pr link", "repo set", "repo unset", "repo show",
 		"fly org add", "fly org remove", "vercel team add", "vercel team remove",
@@ -79,7 +78,7 @@ func helpServer(t *testing.T) (*httptest.Server, *int32) {
 // helpFor runs args and fails unless they print a help page on stdout and nothing on stderr. It returns the page.
 func helpFor(t *testing.T, srv *httptest.Server, args ...string) string {
 	t.Helper()
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run(args, h.deps); code != 0 {
 		t.Errorf("%q: code = %d, want 0", args, code)
 	}
@@ -177,7 +176,7 @@ func TestHelpFlagNeverRunsTheCommand(t *testing.T) {
 		{"upgrade", "--help"},
 	} {
 		asked := 0
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.terminal("tok", nil, &asked)
 		if code := cli.Run(args, h.deps); code != 0 || !strings.Contains(h.out.String(), "Usage:\n") {
 			t.Errorf("%q: code = %d, stdout %q, stderr %q", args, code, h.out, h.errb)
@@ -197,7 +196,7 @@ func TestHelpFlagNeverRunsTheCommand(t *testing.T) {
 // The help and the README say the same about which config file deploys.
 func TestDeployConfigIsDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -221,7 +220,7 @@ func TestDeployConfigIsDocumentedInStep(t *testing.T) {
 // The help and the README say the same about how a Vercel repo deploys.
 func TestVercelDeployIsDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -250,7 +249,7 @@ func TestVercelDeployIsDocumentedInStep(t *testing.T) {
 // The help and the README say the same about a repo with several apps.
 func TestSeveralAppsAreDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -284,7 +283,7 @@ func TestSeveralAppsAreDocumentedInStep(t *testing.T) {
 // The help and the README say the same about the pull requests the release queue shows Blocked.
 func TestBlockedPullRequestsAreDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -343,7 +342,7 @@ func TestAppNamesAreDocumentedInStep(t *testing.T) {
 // The help and the README both name the status line repo show prints.
 func TestRepoShowStatusLineIsDocumented(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "repo", "show"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -369,7 +368,7 @@ func TestVercelIsDocumentedInStep(t *testing.T) {
 	}
 	texts := map[string]string{"README": strings.ReplaceAll(string(readme), "`", "")}
 	for name, args := range map[string][]string{"team add help": {"help", "vercel", "team", "add"}, "repo set help": {"help", "repo", "set"}} {
-		h := newHarness(t, srv, nil)
+		h := newHarness(t, srv, nil, nil)
 		if code := cli.Run(args, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
 		}
@@ -392,7 +391,7 @@ func TestVercelIsDocumentedInStep(t *testing.T) {
 
 func TestHelpNeedsNoConfig(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	h.deps.Getenv = func(string) string { return "" } // no XDG_CONFIG_HOME or HOME: the config can't be found
 
 	if code := cli.Run([]string{"whoami", "--help"}, h.deps); code != 0 {
@@ -434,7 +433,7 @@ func TestUnknownCommand(t *testing.T) {
 		{[]string{"fly", "org", "list"}, "cadre fly org has no list command.\nRun cadre help fly org to see its commands.\n"},
 		{[]string{"fly", "org", "ad", "acme"}, "cadre fly org has no ad command.\nDid you mean cadre fly org add?\nRun cadre help fly org to see its commands.\n"},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(c.args, h.deps); code != 2 {
 			t.Errorf("%q: code = %d, want 2", c.args, code)
 		}
@@ -456,7 +455,7 @@ func TestWrongArgumentsPrintThatCommandsUsage(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"login"}, usageLogin},
+		{[]string{"login", "extra"}, usageLogin},
 		{[]string{"whoami", "extra"}, usageWhoami},
 		{[]string{"status", "wish-reminders", "extra"}, usageStatus},
 		{[]string{"project", "create"}, usageProjectCreate},
@@ -479,7 +478,7 @@ func TestWrongArgumentsPrintThatCommandsUsage(t *testing.T) {
 		{[]string{"vercel", "team", "remove"}, usageVercelTeamRemove},
 		{[]string{"upgrade", "now"}, usageUpgrade},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(c.args, h.deps); code != 2 {
 			t.Errorf("%q: code = %d, want 2", c.args, code)
 		}
@@ -583,7 +582,7 @@ func TestProjectCreateHelpGivesArtifactDesignLinks(t *testing.T) {
 // The help and the README both say cadre status names a design that isn't validated.
 func TestStatusDesignWarningIsDocumented(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -603,7 +602,7 @@ func TestStatusDesignWarningIsDocumented(t *testing.T) {
 // The help and the README both say login names the key after this computer.
 func TestLoginNamesTheKeyIsDocumented(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -617,5 +616,120 @@ func TestLoginNamesTheKeyIsDocumented(t *testing.T) {
 		if !strings.Contains(strings.Join(strings.Fields(text), " "), want) {
 			t.Errorf("%s doesn't say %q", name, want)
 		}
+	}
+}
+
+func squashed(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// The top help lists orgs and logout, and the global --org beside --json.
+func TestTopHelpListsOrgsLogoutAndTheOrgFlag(t *testing.T) {
+	srv, _ := helpServer(t)
+	h := newHarness(t, srv, nil, nil)
+	if code := cli.Run([]string{"help"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	out := h.out.String()
+	for _, want := range []string{"orgs ", "logout ", "--org <slug>", "--json"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("help doesn't list %q:\n%s", want, out)
+		}
+	}
+}
+
+// login's help names --org and the default server, and never shows --url.
+func TestLoginHelpNamesOrgAndNeverURL(t *testing.T) {
+	srv, _ := helpServer(t)
+	h := newHarness(t, srv, nil, nil)
+	if code := cli.Run([]string{"help", "login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	out := squashed(h.out.String())
+	for _, want := range []string{"cadre login [--org <slug>]", "https://www.usecadre.app", "the server your config file stores", "the browser asks"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("login help doesn't say %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "--url") {
+		t.Errorf("login help shows --url:\n%s", out)
+	}
+}
+
+// orgs' help says what each column is and what (this folder) means; logout's says what it removes and that the key stays.
+func TestOrgsAndLogoutHelpSayWhatTheyDo(t *testing.T) {
+	srv, _ := helpServer(t)
+	for command, wants := range map[string][]string{
+		"orgs": {"organization", "server", "email", "(this folder)"},
+		"logout": {
+			"Removes", "may ask each login's server whether its organization follows this folder's repo",
+			"It doesn't revoke the key", "the key stays on the organization's Keys page until it is revoked or expires",
+		},
+	} {
+		h := newHarness(t, srv, nil, nil)
+		if code := cli.Run([]string{"help", command}, h.deps); code != 0 {
+			t.Fatalf("%s: code = %d, stderr %q", command, code, h.errb)
+		}
+		for _, want := range wants {
+			if !strings.Contains(squashed(h.out.String()), want) {
+				t.Errorf("%s help doesn't say %q:\n%s", command, want, h.out)
+			}
+		}
+		if strings.Contains(h.out.String(), "does not call Cadre") {
+			t.Errorf("%s help says it does not call Cadre:\n%s", command, h.out)
+		}
+	}
+}
+
+// login's and whoami's help say --json prints the organization, and whoami's that it names the organization.
+func TestLoginAndWhoamiHelpNameTheOrganization(t *testing.T) {
+	srv, _ := helpServer(t)
+	for command, wants := range map[string][]string{
+		"login":  {"Print the email, URL and organization as JSON"},
+		"whoami": {"Show the organization and account you're using", "Print the email, URL and organization as JSON"},
+	} {
+		h := newHarness(t, srv, nil, nil)
+		if code := cli.Run([]string{"help", command}, h.deps); code != 0 {
+			t.Fatalf("%s: code = %d, stderr %q", command, code, h.errb)
+		}
+		for _, want := range wants {
+			if !strings.Contains(squashed(h.out.String()), want) {
+				t.Errorf("%s help doesn't say %q:\n%s", command, want, h.out)
+			}
+		}
+	}
+}
+
+// The README's Configuration section says the same as the help about logins per organization, and --url stays under
+// Development.
+func TestReadmeDocumentsLoginsPerOrganization(t *testing.T) {
+	raw, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme := string(raw)
+	dev := strings.Index(readme, "## Development")
+	if dev < 0 {
+		t.Fatal("README has no Development section")
+	}
+	for _, want := range []string{
+		"one login per organization", "usecadre.app", "CADRE_ORG", "CADRE_CONFIG_DIR", "GH_CONFIG_DIR",
+		"--org <slug>", "origin", "CADRE_URL", "cadre login [--org <slug>]", "cadre orgs", "cadre logout",
+		"CADRE_CONFIG_DIR=~/.config/cadre-dev cadre login --url http://www.cadre.localhost:4000",
+		"Shows the organization, its address and the account you're signed in as",
+	} {
+		if !strings.Contains(squashed(readme), want) {
+			t.Errorf("README doesn't say %q", want)
+		}
+	}
+	if i := strings.Index(readme, "--url"); i < dev {
+		t.Errorf("README shows --url before its Development section (offset %d)", i)
+	}
+	if strings.Contains(readme, "colette-cadre.fly.dev") {
+		t.Errorf("README still names colette-cadre.fly.dev")
+	}
+	if !strings.Contains(readme, "\ntest -z \"$(gofmt -l .)\" && go vet ./... && go test ./...\n") {
+		t.Errorf("README doesn't give the checks command a line of its own")
+	}
+	if n := strings.Count(readme, "\n"); n > 72 {
+		t.Errorf("README has %d lines, want 72 at most", n)
 	}
 }

@@ -18,21 +18,21 @@ var specRef = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)/([1-9][0-9]*)$`)
 
 // runSpec dispatches `spec pull <project>/<n> [-o <file>]` and
 // `spec push <project>/<n> <file> [--base <version>]`.
-func runSpec(env Env, asJSON bool, args []string) int {
+func runSpec(env Env, asJSON bool, org string, args []string) int {
 	if len(args) == 0 {
 		return showHelp(env, []string{"spec"})
 	}
 	switch args[0] {
 	case "pull":
-		return runPull(env, asJSON, args[1:])
+		return runPull(env, asJSON, org, args[1:])
 	case "push":
-		return runPush(env, asJSON, args[1:])
+		return runPush(env, asJSON, org, args[1:])
 	default:
 		return unknownCommand(env, "spec", args[0])
 	}
 }
 
-func runPull(env Env, asJSON bool, args []string) int {
+func runPull(env Env, asJSON bool, org string, args []string) int {
 	output, rest, ok := takeFlag(args, "-o")
 	if !ok || len(rest) == 0 {
 		return usageError(env, "spec pull")
@@ -44,10 +44,10 @@ func runPull(env Env, asJSON bool, args []string) int {
 	pull := func(ctx context.Context, s *session, _ []string) int {
 		return pullSpec(ctx, s, slug, number, output)
 	}
-	return runCommand(env, asJSON, "spec pull", rest[1:], 0, pull)
+	return runCommand(env, asJSON, org, "spec pull", rest[1:], 0, pull)
 }
 
-func runPush(env Env, asJSON bool, args []string) int {
+func runPush(env Env, asJSON bool, org string, args []string) int {
 	base, rest, ok := takeFlag(args, "--base")
 	if !ok || len(rest) == 0 {
 		return usageError(env, "spec push")
@@ -59,7 +59,7 @@ func runPush(env Env, asJSON bool, args []string) int {
 	push := func(ctx context.Context, s *session, files []string) int {
 		return pushSpec(ctx, s, slug, number, files[0], base)
 	}
-	return runCommand(env, asJSON, "spec push", rest[1:], 1, push)
+	return runCommand(env, asJSON, org, "spec push", rest[1:], 1, push)
 }
 
 // takeFlag removes the flag name and its value, written `name value` or `name=value`, from args.
@@ -109,10 +109,6 @@ func parseSpecRef(ref string) (string, int, bool) {
 }
 
 func pullSpec(ctx context.Context, s *session, slug string, number int, output string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	pulled, err := s.client.PullSpec(ctx, slug, number)
 	if errors.Is(err, api.ErrMilestoneNotFound) {
 		fmt.Fprintf(s.env.Stderr, "No milestone %s/%d on %s.\n", slug, number, s.baseURL)
@@ -150,10 +146,6 @@ func pushSpec(ctx context.Context, s *session, slug string, number int, file, ba
 		fmt.Fprintf(s.env.Stderr, "%s is not UTF-8 text.\n", file)
 		return 1
 	}
-	if !s.requireKey() {
-		return 1
-	}
-
 	pushed, err := s.client.PushSpec(ctx, slug, number, string(spec), base)
 	switch {
 	case errors.Is(err, api.ErrMilestoneNotFound):
