@@ -37,7 +37,7 @@ func runLogin(env Env, asJSON bool, org string, args []string) int {
 
 	server := loginServerURL(cfg, given)
 	s := newSession(env, asJSON, cfgPath, cfg, config.Login{URL: server})
-	if cfg.Server != server && len(cfg.Logins) > 0 {
+	if cfg.Replaces(server) {
 		fmt.Fprintf(s.progress(), "This replaces your logins to %s.\n", cfg.Server)
 	}
 	return login(ctx, s, org)
@@ -127,16 +127,25 @@ func legacyDropped(err error, cfg config.Config) bool {
 	return errors.As(err, &pick) && cfg.Legacy == nil
 }
 
-// parseServerURL accepts an absolute http(s) URL with a host and no credentials, query or
-// fragment, and returns it without a trailing slash.
+// defaultPorts is the port each scheme --url accepts implies.
+var defaultPorts = map[string]string{"http": "80", "https": "443"}
+
+// parseServerURL accepts an absolute http(s) URL with a host, no credentials, query or fragment, and no path but
+// "/". It returns it as scheme://host[:port], lower-cased and without its scheme's default port, so one server is
+// always written the same way.
 func parseServerURL(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", false
 	}
-	ok := (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil &&
-		u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
-	return strings.TrimRight(raw, "/"), ok
+	port, known := defaultPorts[u.Scheme] // url.Parse lower-cases the scheme
+	ok := known && u.Host != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
+		(u.Path == "" || u.Path == "/")
+	if !ok {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(u.Host), ":"+port), ":")
+	return u.Scheme + "://" + host, true
 }
 
 func login(ctx context.Context, s *session, org string) int {

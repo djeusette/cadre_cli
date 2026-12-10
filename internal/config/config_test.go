@@ -249,3 +249,22 @@ func TestRemove(t *testing.T) {
 		t.Errorf("config = %+v, want only mosh on the same server", c)
 	}
 }
+
+func TestReplaces(t *testing.T) {
+	withLogins := config.Config{Server: "https://www.x.test", Logins: []config.Login{{Organization: "colette"}}}
+	for _, c := range []struct {
+		name   string
+		cfg    config.Config
+		server string
+		want   bool
+	}{
+		{"another server with logins", withLogins, "https://www.y.test", true},
+		{"the same server", withLogins, "https://www.x.test", false},
+		{"another server with no login", config.Config{Server: "https://www.x.test"}, "https://www.y.test", false},
+		{"an empty config", config.Config{}, "https://www.x.test", false},
+	} {
+		if got := c.cfg.Replaces(c.server); got != c.want {
+			t.Errorf("%s: Replaces = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

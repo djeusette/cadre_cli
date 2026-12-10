@@ -65,11 +65,16 @@ func (c Config) Find(slug string) (Login, bool) {
 	return Login{}, false
 }
 
+// Replaces reports whether a login to server would replace the logins stored: they are for another server.
+func (c Config) Replaces(server string) bool {
+	return c.Server != server && len(c.Logins) > 0
+}
+
 // Put stores l under its organization on server. A login for another server
 // empties the list first, and Put then reports replaced.
 func (c *Config) Put(server string, l Login) (replaced bool) {
+	replaced = c.Replaces(server)
 	if c.Server != server {
-		replaced = len(c.Logins) > 0
 		c.Server = server
 		c.Logins = nil
 	}

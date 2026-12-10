@@ -443,6 +443,32 @@ func TestLoginWithAnOrganizationsURLKeepsItsPort(t *testing.T) {
 	}
 }
 
+func TestLoginReadsTheStoredServerWrittenAnotherWayAsTheSame(t *testing.T) {
+	for _, address := range []string{"HTTPS://WWW.usecadre.app", "https://www.usecadre.app:443", "https://www.usecadre.app/", "https://www.usecadre.app:"} {
+		t.Run(address, func(t *testing.T) {
+			s := loginServer(t, 600, answering(approvedColette))
+			h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+
+			if code := cli.Run([]string{"login", "--url", address}, h.deps); code != 0 {
+				t.Fatalf("code = %d, stderr %q", code, h.errb)
+			}
+			if h.out.String() != wwwCodeLines+signedInAsAda {
+				t.Errorf("stdout = %q, want no replace line", h.out)
+			}
+			if len(h.opened) != 1 || h.opened[0] != wwwCodePage {
+				t.Errorf("opened = %v, want %s", h.opened, wwwCodePage)
+			}
+			want := []config.Login{
+				usecadre("northwind").Logins[0],
+				{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+			}
+			if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+				t.Errorf("config = %+v", got)
+			}
+		})
+	}
+}
+
 func TestLoginRefusesAnOrgTheURLContradicts(t *testing.T) {
 	s := loginServer(t, 600, answering(approvedColette))
 	h := pickHarness(t, s.fakeCadre, nil, nil)
@@ -1153,7 +1179,7 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
 	}
-	for _, url := range []string{"", "colette-cadre.fly.dev", "ftp://cadre.example", "https://", "https://user:pw@cadre.example", "https://cadre.example/?a=1", "https://cadre.example/#x"} {
+	for _, url := range []string{"", "colette-cadre.fly.dev", "ftp://cadre.example", "https://", "https://user:pw@cadre.example", "https://cadre.example/?a=1", "https://cadre.example/#x", "https://cadre.example/keys", "https://cadre.example//"} {
 		h := newHarness(t, srv, nil, nil)
 		want := "--url must be an http:// or https:// URL with a host, such as https://www.usecadre.app.\n"
 		if code := cli.Run([]string{"login", "--url=" + url}, h.deps); code != 2 || h.errb.String() != want {
