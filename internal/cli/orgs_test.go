@@ -163,6 +163,30 @@ func TestOrgsPrintsNoControlCharacters(t *testing.T) {
 	}
 }
 
+func TestOrgsBadOrgIsAUsageError(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		vars map[string]string
+		want string
+	}{
+		{[]string{"orgs", "--org", "Not A Slug"}, nil, "--org must be an organization's address name, such as colette.\n"},
+		{[]string{"orgs"}, map[string]string{"CADRE_ORG": "Not A Slug"}, "CADRE_ORG must be an organization's address name, such as colette.\n"},
+	} {
+		f := newFakeCadre(t, answerMe)
+		h := pickHarness(t, f, withLogins("colette"), c.vars)
+
+		if code := cli.Run(c.args, h.deps); code != 2 {
+			t.Errorf("%q: code = %d, want 2", c.args, code)
+		}
+		if h.errb.String() != c.want || h.out.Len() != 0 {
+			t.Errorf("%q: stderr = %q, stdout = %q, want stderr %q", c.args, h.errb, h.out, c.want)
+		}
+		if got := f.all(); len(got) != 0 {
+			t.Errorf("%q: requests = %v, want none", c.args, got)
+		}
+	}
+}
+
 func TestOrgsTakesNoArgument(t *testing.T) {
 	f := newFakeCadre(t, answerMe)
 	h := pickHarness(t, f, withLogins("colette"), nil)

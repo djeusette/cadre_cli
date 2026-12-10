@@ -116,7 +116,7 @@ func (s *session) failAPI(err error) int {
 		fmt.Fprintf(s.env.Stderr, "Too many requests to %s from this address. %s\n", s.baseURL, tryAgain(limited.RetryAfter))
 	case errors.As(err, &verr):
 		for _, fe := range verr.Errors {
-			fmt.Fprintf(s.env.Stderr, "%s: %s\n", fe.Path, fe.Message)
+			fmt.Fprintf(s.env.Stderr, "%s: %s\n", printable(fe.Path), printable(fe.Message))
 		}
 	default:
 		fmt.Fprintf(s.env.Stderr, "Could not complete the request to %s: %s\n", s.baseURL, printable(err.Error()))

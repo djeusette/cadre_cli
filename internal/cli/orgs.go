@@ -29,6 +29,9 @@ func runOrgs(env Env, asJSON bool, org string, args []string) int {
 	if len(args) != 0 {
 		return usageError(env, "orgs")
 	}
+	if _, _, err := namedOrganization(env, org); err != nil {
+		return failPick(env, err)
+	}
 	cfgPath, cfg, err := loadConfig(env)
 	if err != nil {
 		return fail(env, err)

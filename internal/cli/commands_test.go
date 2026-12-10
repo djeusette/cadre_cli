@@ -746,7 +746,8 @@ func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
 }
 
 func TestLoginRejectsAnswerWithoutKey(t *testing.T) {
-	s := loginServer(t, 600, answering(`{"api_key":"","email":"ada@colette.club","expires_at":"x"}`))
+	s := loginServer(t, 600, answering(`{"api_key":"","email":"ada@colette.club","expires_at":"x",`+
+		`"organization":{"slug":"colette","name":"Colette","url":"https://colette.usecadre.app"}}`))
 	h := pickHarness(t, s.fakeCadre, nil, nil)
 
 	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
@@ -754,6 +755,18 @@ func TestLoginRejectsAnswerWithoutKey(t *testing.T) {
 	}
 	if strings.Contains(h.out.String(), "Signed in") || len(h.load(t).Logins) != 0 {
 		t.Errorf("stdout = %q, config = %+v", h.out, h.load(t))
+	}
+}
+
+func TestLoginNamesAnOrganizationWithNoNameByItsSlug(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "", "https://colette.usecadre.app")))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := wwwCodeLines + "Signed in to colette (colette.usecadre.app) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 }
 
@@ -945,6 +958,20 @@ func TestWhoamiNamesTheOrganization(t *testing.T) {
 	}
 	if want := `{"email":"ada@colette.club","url":"http://colette.cadre.test","organization":{"slug":"colette","name":"Colette"}}` + "\n"; h.out.String() != want {
 		t.Errorf("json = %q, want %q", h.out, want)
+	}
+}
+
+func TestWhoamiNamesAnOrganizationWithNoNameByItsSlug(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, `{"email":"ada@colette.club","organization":{"slug":"colette","name":"","url":"http://colette.cadre.test"}}`)
+	})
+	h := pickHarness(t, f, withLogins("colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Signed in to colette (colette.cadre.test) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 }
 

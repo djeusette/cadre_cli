@@ -38,7 +38,11 @@ func whoami(ctx context.Context, s *session, _ []string) int {
 	return printSignedIn(s, who)
 }
 
+// printSignedIn says who is signed in, naming an organization the server gave no name by its slug.
 func printSignedIn(s *session, who signedIn) int {
+	if who.name == "" {
+		who.name = who.slug
+	}
 	if s.asJSON {
 		return printJSON(s, signedInJSON{Email: who.email, URL: who.url, Organization: organizationJSON{Slug: who.slug, Name: who.name}})
 	}

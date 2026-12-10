@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/djeusette/cadre_cli/internal/api"
 )
 
 func TestPrintableDropsControlAndFormatCharacters(t *testing.T) {
@@ -32,5 +34,14 @@ func TestFailAPIPrintsNoControlCharacters(t *testing.T) {
 	}
 	if want := "Could not complete the request to https://colette.usecadre.app: bad [2Janswer\n"; errb.String() != want {
 		t.Errorf("stderr = %q, want %q", errb.String(), want)
+	}
+
+	errb.Reset()
+	invalid := &api.ValidationError{Errors: []api.FieldError{{Path: "na\x1b[2Jme", Message: "is \u202ewrong"}}}
+	if code := s.failAPI(invalid); code != 1 {
+		t.Errorf("validation: code = %d", code)
+	}
+	if want := "na[2Jme: is wrong\n"; errb.String() != want {
+		t.Errorf("validation: stderr = %q, want %q", errb.String(), want)
 	}
 }
