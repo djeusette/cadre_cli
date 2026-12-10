@@ -300,6 +300,16 @@ the repo's target there, when the repo has one app on it.`,
 				},
 			},
 			{
+				name:    "repo rename",
+				summary: "Renames a repo's app in Cadre",
+				forms:   []string{"<repo> <app> <new-name>"},
+				about: `The app keeps its deploys, PRs and steps. Its old name becomes a former name
+that Cadre: lines and --app still find. <app> may be the app's name, a former
+name or its Fly app or Vercel project. Nothing is renamed on Fly or Vercel.`,
+				flags:    []helpRow{jsonFlag},
+				examples: []string{"cadre repo rename admin-app mosh admin"},
+			},
+			{
 				name:    "repo show",
 				summary: "List a repo's deploy targets and last deploys",
 				forms:   []string{"<repo>"},

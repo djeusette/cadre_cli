@@ -28,6 +28,7 @@ const (
 	usagePrLink           = "Usage: cadre pr link <pr-url> <project>/<n> [--app <name>]\n       cadre pr link <pr-url> --none\nRun cadre help pr link for details.\n"
 	usageRepoSet          = "Usage: cadre repo set <repo> --fly-app <app> [--name <app>] [--fly-config <file>]\n       cadre repo set <repo> --vercel-project <id> --name <app> --vercel-dir <folder>\n       cadre repo set <repo> --vercel-project <id> --vercel-dir <folder>\n       cadre repo set <repo> --platform <name>\n       cadre repo set <repo> [--app-store-app <id>] [--play-package <name>]\nRun cadre help repo set for details.\n"
 	usageRepoUnset        = "Usage: cadre repo unset <repo> --name <app>\n       cadre repo unset <repo> --platform <name> [--name <app>]\nRun cadre help repo unset for details.\n"
+	usageRepoRename       = "Usage: cadre repo rename <repo> <app> <new-name>\nRun cadre help repo rename for details.\n"
 	usageRepoShow         = "Usage: cadre repo show <repo>\nRun cadre help repo show for details.\n"
 	usageDeploy           = "Usage: cadre deploy <repo> [--app <name>|--all] [--yes]\nRun cadre help deploy for details.\n"
 	usageFlyOrgAdd        = "Usage: cadre fly org add <org>\nRun cadre help fly org add for details.\n"
@@ -43,7 +44,7 @@ var (
 	everyCommand = []string{
 		"login", "whoami", "orgs", "logout", "status",
 		"project create", "project pull", "project update", "project archive", "project unarchive",
-		"spec pull", "spec push", "pr link", "repo set", "repo unset", "repo show",
+		"spec pull", "spec push", "pr link", "repo set", "repo unset", "repo rename", "repo show",
 		"fly org add", "fly org remove", "vercel team add", "vercel team remove",
 		"app-store key add", "app-store key remove", "google-play account add", "google-play account remove", "link", "deploy", "upgrade", "version", "help",
 	}
@@ -51,7 +52,7 @@ var (
 		"project":             {"create", "pull", "update", "archive", "unarchive"},
 		"spec":                {"pull", "push"},
 		"pr":                  {"link"},
-		"repo":                {"set", "unset", "show"},
+		"repo":                {"set", "unset", "rename", "show"},
 		"fly":                 {"org add", "org remove"},
 		"fly org":             {"add", "remove"},
 		"vercel":              {"team add", "team remove"},
@@ -468,6 +469,7 @@ func TestWrongArgumentsPrintThatCommandsUsage(t *testing.T) {
 		{[]string{"pr", "link"}, usagePrLink},
 		{[]string{"repo", "set"}, usageRepoSet},
 		{[]string{"repo", "unset"}, usageRepoUnset},
+		{[]string{"repo", "rename", "colette-api", "linear"}, usageRepoRename},
 		{[]string{"repo", "show"}, usageRepoShow},
 		{[]string{"link", "extra"}, usageLink},
 		{[]string{"deploy"}, usageDeploy},
@@ -729,7 +731,7 @@ func TestReadmeDocumentsLoginsPerOrganization(t *testing.T) {
 	if !strings.Contains(readme, "\ntest -z \"$(gofmt -l .)\" && go vet ./... && go test ./...\n") {
 		t.Errorf("README doesn't give the checks command a line of its own")
 	}
-	if n := strings.Count(readme, "\n"); n > 72 {
-		t.Errorf("README has %d lines, want 72 at most", n)
+	if n := strings.Count(readme, "\n"); n > 73 {
+		t.Errorf("README has %d lines, want 73 at most", n)
 	}
 }

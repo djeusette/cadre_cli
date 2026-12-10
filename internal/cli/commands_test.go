@@ -2447,6 +2447,80 @@ func TestRepoErrors(t *testing.T) {
 	}
 }
 
+const renamedBody = `{"repo":"colette-api","platform":"fly","name":"kinfield","former_names":["linear"]}`
+
+func TestRepoRename(t *testing.T) {
+	var got linkRequest
+	srv := linkServer(t, 200, renamedBody, &got)
+	h := newHarness(t, srv, colette(), nil)
+
+	if code := cli.Run([]string{"repo", "rename", "colette-api", "linear", "kinfield"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Renamed colette-api's Fly app to kinfield. Its former names still find it: linear.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q", h.out)
+	}
+	if got.method != "PUT" || got.path != "/api/repositories/colette-api/apps/linear/name" || got.auth != "Bearer cadre_abc" {
+		t.Errorf("request = %+v", got)
+	}
+	if len(got.body) != 1 || got.body["name"] != "kinfield" {
+		t.Errorf("body = %v", got.body)
+	}
+}
+
+func TestRepoRenameWithNoFormerNames(t *testing.T) {
+	var got linkRequest
+	srv := linkServer(t, 200, `{"repo":"colette-api","platform":"fly","name":"kinfield","former_names":[]}`, &got)
+	h := newHarness(t, srv, colette(), nil)
+
+	if code := cli.Run([]string{"repo", "rename", "colette-api", "linear", "kinfield"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Renamed colette-api's Fly app to kinfield.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q", h.out)
+	}
+}
+
+func TestRepoRenameJSON(t *testing.T) {
+	var got linkRequest
+	srv := linkServer(t, 200, renamedBody, &got)
+	h := newHarness(t, srv, colette(), nil)
+
+	if code := cli.Run([]string{"--json", "repo", "rename", "colette-api", "linear", "kinfield"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if h.out.String() != renamedBody {
+		t.Errorf("stdout = %q", h.out)
+	}
+}
+
+func TestRepoRenameErrors(t *testing.T) {
+	rename := []string{"repo", "rename", "colette-api", "linear", "kinfield-family"}
+	cases := []struct {
+		status int
+		body   string
+		want   func(server string) string
+	}{
+		{422, `{"errors":[{"path":"name","message":"kinfield-family is already an app of colette-api: pick another name."}]}`, func(string) string {
+			return "name: kinfield-family is already an app of colette-api: pick another name.\n"
+		}},
+		{404, `{"error":"target_not_found"}`, func(string) string { return "colette-api has no app linear. Run cadre repo show colette-api.\n" }},
+		{404, `{"error":"repository_not_found"}`, func(server string) string { return "No repo colette-api on " + server + ".\n" }},
+	}
+	for _, tc := range cases {
+		var got linkRequest
+		srv := linkServer(t, tc.status, tc.body, &got)
+		h := newHarness(t, srv, colette(), nil)
+
+		if code := cli.Run(rename, h.deps); code != 1 {
+			t.Errorf("%d %s: code = %d", tc.status, tc.body, code)
+		}
+		if want := tc.want(srv.URL); h.errb.String() != want {
+			t.Errorf("%d %s: stderr = %q, want %q", tc.status, tc.body, h.errb, want)
+		}
+	}
+}
+
 func TestRepoUsage(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, repoShowBody, &got)
@@ -2468,6 +2542,8 @@ func TestRepoUsage(t *testing.T) {
 		{[]string{"repo", "unset", "colette-site"}, usageRepoUnset},
 		{[]string{"repo", "unset", "--platform", "render"}, usageRepoUnset},
 		{[]string{"repo", "unset", "colette-site", "--fly-app", "x"}, usageRepoUnset},
+		{[]string{"repo", "rename", "colette-api", "linear"}, usageRepoRename},
+		{[]string{"repo", "rename", "colette-api", "linear", "kinfield", "extra"}, usageRepoRename},
 		{[]string{"repo", "show"}, usageRepoShow},
 		{[]string{"repo", "show", "colette-api", "colette-site"}, usageRepoShow},
 	}
@@ -2486,6 +2562,7 @@ func TestRepoNotSignedIn(t *testing.T) {
 	for _, args := range [][]string{
 		{"repo", "set", "colette-api", "--fly-app", "colette-api-prod"},
 		{"repo", "unset", "colette-site", "--platform", "render"},
+		{"repo", "rename", "colette-api", "linear", "kinfield"},
 		{"repo", "show", "colette-api"},
 	} {
 		var got linkRequest
