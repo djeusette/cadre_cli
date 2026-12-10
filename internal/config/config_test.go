@@ -230,3 +230,22 @@ func TestPutOnAnEmptyConfigReplacesNothing(t *testing.T) {
 		t.Errorf("config = %+v", c)
 	}
 }
+
+func TestRemove(t *testing.T) {
+	c := config.Config{Server: "https://www.x.test", Logins: []config.Login{
+		{Organization: "colette", APIKey: "c"}, {Organization: "mosh", APIKey: "m"},
+	}}
+
+	if !c.Remove("colette") {
+		t.Error("Remove(colette) = false, want true")
+	}
+	if c.Remove("colette") {
+		t.Error("Remove(colette) twice = true, want false")
+	}
+	if c.Remove("nope") {
+		t.Error("Remove(nope) = true, want false")
+	}
+	if got := c.Slugs(); !reflect.DeepEqual(got, []string{"mosh"}) || c.Server != "https://www.x.test" {
+		t.Errorf("config = %+v, want only mosh on the same server", c)
+	}
+}

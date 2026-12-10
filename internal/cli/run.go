@@ -56,6 +56,10 @@ func Run(args []string, env Env) int {
 		return runLogin(env, asJSON, org, args[1:])
 	case "whoami":
 		return runCommand(env, asJSON, org, "whoami", args[1:], 0, whoami)
+	case "orgs":
+		return runOrgs(env, asJSON, org, args[1:])
+	case "logout":
+		return runLogout(env, org, args[1:])
 	case "status":
 		return runStatus(env, asJSON, org, args[1:])
 	case "project":

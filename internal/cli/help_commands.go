@@ -47,6 +47,15 @@ Keys page lists it.`,
 				flags:   []helpRow{{"--json", "Print the email and URL as JSON"}},
 			},
 			{
+				name:    "orgs",
+				summary: "List the organizations you're signed in to",
+				flags:   []helpRow{{"--json", "Print the logins as JSON"}},
+			},
+			{
+				name:    "logout",
+				summary: "Remove one login from this computer",
+			},
+			{
 				name:    "status",
 				summary: "Show what can deploy now and what is next",
 				forms:   []string{"[<project>]"},

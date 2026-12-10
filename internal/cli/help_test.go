@@ -41,7 +41,7 @@ const (
 // everyCommand and everyGroup are listed by hand, so a page that goes missing fails here.
 var (
 	everyCommand = []string{
-		"login", "whoami", "status",
+		"login", "whoami", "orgs", "logout", "status",
 		"project create", "project pull", "project update", "project archive", "project unarchive",
 		"spec pull", "spec push", "pr link", "repo set", "repo unset", "repo show",
 		"fly org add", "fly org remove", "vercel team add", "vercel team remove",

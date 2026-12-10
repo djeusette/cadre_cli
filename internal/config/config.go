@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 )
 
@@ -80,6 +81,17 @@ func (c *Config) Put(server string, l Login) (replaced bool) {
 	}
 	c.Logins = append(c.Logins, l)
 	return replaced
+}
+
+// Remove drops the login stored for the organization slug, and reports whether there was one.
+func (c *Config) Remove(slug string) bool {
+	for i, l := range c.Logins {
+		if l.Organization == slug {
+			c.Logins = slices.Delete(c.Logins, i, i+1)
+			return true
+		}
+	}
+	return false
 }
 
 // Slugs returns the organizations with a login, sorted.

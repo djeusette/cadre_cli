@@ -38,8 +38,9 @@ const (
 
 // pickError is why no login was picked: the line the CLI prints, and whether the call itself was wrong (exit 2).
 type pickError struct {
-	line  string
-	usage bool
+	line    string
+	usage   bool
+	unclear bool // several logins and nothing to tell them apart: step 5's second line
 }
 
 func (e *pickError) Error() string { return e.line }
@@ -200,7 +201,7 @@ func noPick(cfg config.Config) error {
 	if len(cfg.Logins) == 0 {
 		return &pickError{line: msgNotSignedIn}
 	}
-	return &pickError{line: fmt.Sprintf("You have logins for %s. Add --org <slug> to say which organization.", strings.Join(cfg.Slugs(), ", "))}
+	return &pickError{line: fmt.Sprintf("You have logins for %s. Add --org <slug> to say which organization.", strings.Join(cfg.Slugs(), ", ")), unclear: true}
 }
 
 // migrate turns a stored single login into the list's first login, asking its server which organization the key is
