@@ -388,6 +388,39 @@ func TestLegacyLoginUnreachableLeavesTheFileUntouched(t *testing.T) {
 	}
 }
 
+// failingWith fails every request with err.
+type failingWith struct{ err error }
+
+func (f failingWith) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+func TestLegacyLoginLinesPrintNoControlCharacters(t *testing.T) {
+	t.Run("an address off the base", func(t *testing.T) {
+		f := newFakeCadre(t, meWithOrganization("colette", `http://colette.evil.test/\u001b[2J`))
+		h := pickHarness(t, f, nil, nil)
+		writeConfig(t, h, legacyColette)
+
+		if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+			t.Errorf("code = %d, want 1", code)
+		}
+		if want := "http://colette.cadre.test answered an address outside cadre.test: http://colette.evil.test/[2J. Nothing was saved.\n"; h.errb.String() != want {
+			t.Errorf("stderr = %q, want %q", h.errb, want)
+		}
+	})
+	t.Run("a failed request", func(t *testing.T) {
+		f := newFakeCadre(t, answerMe)
+		h := pickHarness(t, f, nil, nil)
+		h.deps.HTTP = &http.Client{Transport: failingWith{errors.New("bad \x1b[2Janswer")}}
+		writeConfig(t, h, legacyColette)
+
+		if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+			t.Errorf("code = %d, want 1", code)
+		}
+		if strings.ContainsRune(h.errb.String(), '\x1b') || !strings.Contains(h.errb.String(), "bad [2Janswer") {
+			t.Errorf("stderr = %q, want the error without its ESC", h.errb)
+		}
+	})
+}
+
 func TestLegacyLoginAnswerOffBaseIsRefused(t *testing.T) {
 	outside := func(address string) string {
 		return "http://colette.cadre.test answered an address outside cadre.test: " + address + ". Nothing was saved.\n"

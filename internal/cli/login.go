@@ -86,9 +86,10 @@ func loginURLArg(args []string) (raw string, hasURL, ok bool) {
 	}
 }
 
-// organizationAddress reads address as an organization's: when its host's first label is shaped like a slug and isn't
-// www, and the rest of the host is a domain, it returns that domain's www server and the slug. Any other address is
-// returned as given, naming no organization.
+// organizationAddress reads address as an organization's: when its host has three labels or more and its first label
+// is shaped like a slug and isn't www, it returns the www server of the rest of the host and the slug. A bare domain,
+// two labels such as usecadre.app, names its own www server and no organization. Any other address is returned as
+// given, naming no organization.
 func organizationAddress(address string) (server, slug string) {
 	u, err := url.Parse(address)
 	if err != nil {
@@ -97,7 +98,12 @@ func organizationAddress(address string) (server, slug string) {
 	host := strings.ToLower(u.Hostname())
 	base, ok := baseDomain(host)
 	first, _, _ := strings.Cut(host, ".")
-	if !ok || first == "www" || !shapedSlug(first) {
+	switch {
+	case !ok || first == "www":
+		return address, ""
+	case !strings.Contains(base, "."):
+		return u.Scheme + "://" + withPort("www."+host, u.Port()), ""
+	case !shapedSlug(first):
 		return address, ""
 	}
 	return u.Scheme + "://" + withPort("www."+base, u.Port()), first

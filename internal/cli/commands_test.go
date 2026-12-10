@@ -462,16 +462,24 @@ func TestLoginRefusesAnOrgTheURLContradicts(t *testing.T) {
 }
 
 func TestLoginKeepsAnAddressThatNamesNoOrganization(t *testing.T) {
-	for _, address := range []string{"http://127.0.0.1:4000", "http://localhost:4000", "https://www.cadre.test", "https://a--b.cadre.test"} {
+	for _, c := range []struct{ address, server string }{
+		{"http://127.0.0.1:4000", "http://127.0.0.1:4000"},
+		{"http://localhost:4000", "http://localhost:4000"},
+		{"https://www.cadre.test", "https://www.cadre.test"},
+		{"https://a--b.cadre.test", "https://a--b.cadre.test"},
+		{"https://usecadre.app", "https://www.usecadre.app"},
+		{"https://UseCadre.App/", "https://www.usecadre.app"},
+		{"http://cadre.localhost:4000", "http://www.cadre.localhost:4000"},
+	} {
 		s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
 		h := pickHarness(t, s.fakeCadre, nil, nil)
 
-		cli.Run([]string{"login", "--url", address}, h.deps)
-		if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != address+"/api/cli/logins" {
-			t.Errorf("%s: requests = %v", address, got)
+		cli.Run([]string{"login", "--url", c.address}, h.deps)
+		if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != c.server+"/api/cli/logins" {
+			t.Errorf("%s: requests = %v, want a start on %s", c.address, got, c.server)
 		}
 		if got := s.startBodies(); !slices.Equal(got, []string{""}) {
-			t.Errorf("%s: starts = %q, want one naming no organization", address, got)
+			t.Errorf("%s: starts = %q, want one naming no organization", c.address, got)
 		}
 	}
 }

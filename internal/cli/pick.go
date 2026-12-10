@@ -224,7 +224,7 @@ func migrate(ctx context.Context, env Env, cfg *config.Config, cfgPath string) e
 		}
 		return &pickError{line: fmt.Sprintf("Your login to %s no longer works. Run cadre login.", address)}
 	case err != nil:
-		return &pickError{line: fmt.Sprintf("Could not reach %s to update your login: %v.", address, err)}
+		return &pickError{line: fmt.Sprintf("Could not reach %s to update your login: %s.", address, printable(err.Error()))}
 	case me.Organization == nil:
 		return &pickError{line: fmt.Sprintf("%s didn't say which organization this key is for. Nothing was saved.", address)}
 	}
@@ -232,7 +232,7 @@ func migrate(ctx context.Context, env Env, cfg *config.Config, cfgPath string) e
 	server := frontDoor(address)
 	organizationURL, ok := acceptedURL(server, me.Organization.Slug, me.Organization.URL)
 	if !ok {
-		return &pickError{line: fmt.Sprintf("%s answered an address outside %s: %s. Nothing was saved.", address, baseOf(address), me.Organization.URL)}
+		return &pickError{line: fmt.Sprintf("%s answered an address outside %s: %s. Nothing was saved.", address, baseOf(address), printable(me.Organization.URL))}
 	}
 	cfg.Legacy = nil
 	cfg.Put(server, config.Login{Organization: me.Organization.Slug, URL: organizationURL, APIKey: legacy.APIKey, Email: me.Email})
