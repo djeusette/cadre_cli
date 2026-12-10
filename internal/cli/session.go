@@ -91,8 +91,7 @@ func loginClient(env Env, login config.Login) *api.Client {
 // failPick prints why no login was picked and returns 2 for a wrong call, else 1.
 func failPick(env Env, err error) int {
 	fmt.Fprintln(env.Stderr, err)
-	var pick *pickError
-	if errors.As(err, &pick) && pick.usage {
+	if isPick(err, pickUsage) {
 		return 2
 	}
 	return 1

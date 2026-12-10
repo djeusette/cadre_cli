@@ -580,8 +580,9 @@ func TestLoginStopsWhenALegacyLoginCantBeUpdated(t *testing.T) {
 	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if want := "Could not reach https://colette.usecadre.app to update your login: "; !strings.HasPrefix(h.errb.String(), want) {
-		t.Errorf("stderr = %q, want %q…", h.errb, want)
+	if want := "Could not reach https://colette.usecadre.app to update your login: "; !strings.HasPrefix(h.errb.String(), want) ||
+		!strings.HasSuffix(h.errb.String(), ".\n"+msgRemoveLegacy) {
+		t.Errorf("stderr = %q, want %q… then %q", h.errb, want, msgRemoveLegacy)
 	}
 	if got := readConfig(t, h); string(got) != string(before) {
 		t.Errorf("config = %s, want it unchanged", got)

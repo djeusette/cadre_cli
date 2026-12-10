@@ -31,7 +31,7 @@ func runLogin(env Env, asJSON bool, org string, args []string) int {
 		return fail(env, err)
 	}
 	ctx := context.Background()
-	if err := migrate(ctx, env, &cfg, cfgPath); err != nil && !legacyDropped(err, cfg) {
+	if err := migrate(ctx, env, &cfg, cfgPath); err != nil && !isPick(err, pickLegacyDropped) {
 		return failPick(env, err)
 	}
 
@@ -118,13 +118,6 @@ func loginServerURL(cfg config.Config, given string) string {
 		return cfg.Server
 	}
 	return defaultServer
-}
-
-// legacyDropped reports whether migrate's err says only that it dropped a stored single login whose key or address
-// no longer works, which this login replaces.
-func legacyDropped(err error, cfg config.Config) bool {
-	var pick *pickError
-	return errors.As(err, &pick) && cfg.Legacy == nil
 }
 
 // defaultPorts is the port each scheme --url accepts implies.

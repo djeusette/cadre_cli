@@ -289,6 +289,9 @@ func readConfig(t *testing.T, h *harness) []byte {
 
 const legacyColette = `{"url":"http://colette.cadre.test","api_key":"cadre_old","email":"ada@colette.club"}`
 
+// msgRemoveLegacy is the line after each refusal that keeps a stored single login.
+const msgRemoveLegacy = "Run cadre logout to remove it.\n"
+
 // meWithOrganization answers GET /api/me with the organization slug at address.
 func meWithOrganization(slug, address string) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, _ *http.Request) {
@@ -366,9 +369,9 @@ func TestLegacyLoginUnreachableLeavesTheFileUntouched(t *testing.T) {
 	}{
 		{"unreachable", down, "Could not reach http://colette.cadre.test to update your login: "},
 		{"a server error", newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 500, `boom`) }),
-			"Could not reach http://colette.cadre.test to update your login: the server answered with an unexpected status 500.\n"},
+			"Could not reach http://colette.cadre.test to update your login: the server answered with an unexpected status 500.\n" + msgRemoveLegacy},
 		{"rate limited", newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 429, `{"error":"rate_limited"}`) }),
-			"Could not reach http://colette.cadre.test to update your login: too many requests.\n"},
+			"Could not reach http://colette.cadre.test to update your login: too many requests.\n" + msgRemoveLegacy},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -378,7 +381,7 @@ func TestLegacyLoginUnreachableLeavesTheFileUntouched(t *testing.T) {
 			if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 				t.Errorf("code = %d, want 1", code)
 			}
-			if !strings.HasPrefix(h.errb.String(), tt.want) || !strings.HasSuffix(h.errb.String(), ".\n") {
+			if !strings.HasPrefix(h.errb.String(), tt.want) || !strings.HasSuffix(h.errb.String(), ".\n"+msgRemoveLegacy) {
 				t.Errorf("stderr = %q, want %q", h.errb, tt.want)
 			}
 			if after := readConfig(t, h); string(after) != string(before) {
@@ -402,7 +405,7 @@ func TestLegacyLoginLinesPrintNoControlCharacters(t *testing.T) {
 		if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 			t.Errorf("code = %d, want 1", code)
 		}
-		if want := "http://colette.cadre.test answered an address outside cadre.test: http://colette.evil.test/[2J. Nothing was saved.\n"; h.errb.String() != want {
+		if want := "http://colette.cadre.test answered an address outside cadre.test: http://colette.evil.test/[2J. Nothing was saved.\n" + msgRemoveLegacy; h.errb.String() != want {
 			t.Errorf("stderr = %q, want %q", h.errb, want)
 		}
 	})
@@ -423,7 +426,7 @@ func TestLegacyLoginLinesPrintNoControlCharacters(t *testing.T) {
 
 func TestLegacyLoginAnswerOffBaseIsRefused(t *testing.T) {
 	outside := func(address string) string {
-		return "http://colette.cadre.test answered an address outside cadre.test: " + address + ". Nothing was saved.\n"
+		return "http://colette.cadre.test answered an address outside cadre.test: " + address + ". Nothing was saved.\n" + msgRemoveLegacy
 	}
 	tests := []struct {
 		name   string
@@ -442,7 +445,7 @@ func TestLegacyLoginAnswerOffBaseIsRefused(t *testing.T) {
 		{"userinfo", meWithOrganization("colette", "http://eve@colette.cadre.test"), outside("http://eve@colette.cadre.test")},
 		{"a slug out of shape", meWithOrganization("co--lette", "http://co--lette.cadre.test"), outside("http://co--lette.cadre.test")},
 		{"no organization", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, `{"email":"ada@colette.club"}`) },
-			"http://colette.cadre.test didn't say which organization this key is for. Nothing was saved.\n"},
+			"http://colette.cadre.test didn't say which organization this key is for. Nothing was saved.\n" + msgRemoveLegacy},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -500,7 +503,7 @@ func TestLegacyLoginOnASingleLabelHostIsRefused(t *testing.T) {
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 		t.Errorf("code = %d, want 1", code)
 	}
-	if want := "http://localhost:4000 answered an address outside localhost: http://colette.localhost:4000. Nothing was saved.\n"; h.errb.String() != want {
+	if want := "http://localhost:4000 answered an address outside localhost: http://colette.localhost:4000. Nothing was saved.\n" + msgRemoveLegacy; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
 	if after := readConfig(t, h); string(after) != string(before) {
@@ -875,7 +878,7 @@ func TestLegacyLoginAtAnIPAddressHasNoBaseDomain(t *testing.T) {
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
 		t.Errorf("code = %d, want 1", code)
 	}
-	if want := "http://127.0.0.1:4000 answered an address outside 127.0.0.1: http://colette.0.0.1:4000. Nothing was saved.\n"; h.errb.String() != want {
+	if want := "http://127.0.0.1:4000 answered an address outside 127.0.0.1: http://colette.0.0.1:4000. Nothing was saved.\n" + msgRemoveLegacy; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
 	if after := readConfig(t, h); string(after) != string(before) {

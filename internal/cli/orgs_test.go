@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/djeusette/cadre_cli/internal/cli"
@@ -416,5 +417,77 @@ func TestLogoutStopsWhenTheLegacyLoginNoLongerWorks(t *testing.T) {
 	}
 	if want := "Your login to http://colette.cadre.test no longer works. Run cadre login.\n"; h.errb.String() != want || h.out.Len() != 0 {
 		t.Errorf("stderr = %q, stdout = %q, want stderr %q", h.errb, h.out, want)
+	}
+}
+
+// A stored single login that can't be updated is dropped by logout with no --org, without another request.
+func TestLogoutDropsALegacyLoginThatCannotBeUpdated(t *testing.T) {
+	down := newFakeCadre(t, answerMe)
+	down.srv.Close()
+	tests := []struct {
+		name     string
+		f        *fakeCadre
+		requests int
+	}{
+		{"unreachable", down, 0},
+		{"an address off the base", newFakeCadre(t, meWithOrganization("colette", "http://colette.evil.test")), 1},
+		{"no organization", newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, `{"email":"ada@colette.club"}`) }), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := pickHarness(t, tt.f, nil, nil)
+			writeConfig(t, h, legacyColette)
+
+			if code := cli.Run([]string{"logout"}, h.deps); code != 0 {
+				t.Fatalf("code = %d, stderr %q", code, h.errb)
+			}
+			if want := "Logged out of http://colette.cadre.test.\n"; h.out.String() != want || h.errb.Len() != 0 {
+				t.Errorf("stdout = %q, stderr = %q, want stdout %q", h.out, h.errb, want)
+			}
+			if got := h.load(t); got.Legacy != nil || len(got.Logins) != 0 {
+				t.Errorf("config = %+v, want no login", got)
+			}
+			if strings.Contains(string(readConfig(t, h)), "cadre_old") {
+				t.Errorf("file = %s, still holds the key", readConfig(t, h))
+			}
+			if got := tt.f.all(); len(got) != tt.requests {
+				t.Errorf("requests = %v, want %d", got, tt.requests)
+			}
+		})
+	}
+}
+
+// logout --org names an organization, which a stored single login that can't be updated may not be: it stays.
+func TestLogoutWithOrgKeepsALegacyLoginThatCannotBeUpdated(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, `{"email":"ada@colette.club"}`) })
+	h := pickHarness(t, f, nil, nil)
+	before := writeConfig(t, h, legacyColette)
+
+	if code := cli.Run([]string{"logout", "--org", "colette"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	want := "http://colette.cadre.test didn't say which organization this key is for. Nothing was saved.\n" + msgRemoveLegacy
+	if h.errb.String() != want || h.out.Len() != 0 {
+		t.Errorf("stderr = %q, stdout = %q, want stderr %q", h.errb, h.out, want)
+	}
+	if after := readConfig(t, h); string(after) != string(before) {
+		t.Errorf("file = %s, want it untouched", after)
+	}
+}
+
+func TestLogoutThatCannotSaveTheDroppedLegacyLoginSaysSo(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, `{"email":"ada@colette.club"}`) })
+	h := pickHarness(t, f, nil, nil)
+	before := writeConfig(t, h, legacyColette)
+	readOnlyConfigDir(t, h)
+
+	if code := cli.Run([]string{"logout"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "could not save " + h.cfgPath + ": "; !strings.HasPrefix(h.errb.String(), want) || h.out.Len() != 0 {
+		t.Errorf("stderr = %q, stdout = %q, want stderr starting %q", h.errb, h.out, want)
+	}
+	if after := readConfig(t, h); string(after) != string(before) {
+		t.Errorf("file = %s, want it untouched", after)
 	}
 }

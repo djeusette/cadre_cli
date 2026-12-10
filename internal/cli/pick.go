@@ -39,14 +39,30 @@ type picked struct {
 	repo  string
 }
 
-// pickError is why no login was picked: the line the CLI prints, and whether the call itself was wrong (exit 2).
+// pickKind is what kind of reason a pickError gives, for the callers that act on it.
+type pickKind int
+
+const (
+	pickStop          pickKind = iota // any other reason: the command stops (exit 1)
+	pickUsage                         // the call itself was wrong (exit 2)
+	pickUnclear                       // several logins and nothing to tell them apart: step 5's second line
+	pickLegacyDropped                 // migrate dropped a stored single login whose key or address no longer works
+	pickLegacyKept                    // migrate could not update a stored single login, and kept it
+)
+
+// pickError is why no login was picked: the line the CLI prints, and its kind.
 type pickError struct {
-	line    string
-	usage   bool
-	unclear bool // several logins and nothing to tell them apart: step 5's second line
+	line string
+	kind pickKind
 }
 
 func (e *pickError) Error() string { return e.line }
+
+// isPick reports whether err is a pickError of kind.
+func isPick(err error, kind pickKind) bool {
+	var pick *pickError
+	return errors.As(err, &pick) && pick.kind == kind
+}
 
 // resolve picks the login a command uses, first match wins: a stored single login is migrated first (step 0), then
 // --org (1), CADRE_ORG (2), the only login (3), the only organization that follows the checkout's repo (4). With
@@ -189,7 +205,7 @@ func checkedSlug(slug, where string, from source) (string, source, error) {
 }
 
 func badOrg(where string) error {
-	return &pickError{line: where + " must be an organization's address name, such as colette.", usage: true}
+	return &pickError{line: where + " must be an organization's address name, such as colette.", kind: pickUsage}
 }
 
 func shapedSlug(slug string) bool {
@@ -201,12 +217,13 @@ func noPick(cfg config.Config) error {
 	if len(cfg.Logins) == 0 {
 		return &pickError{line: msgNotSignedIn}
 	}
-	return &pickError{line: fmt.Sprintf("You have logins for %s. Add --org <slug> to say which organization.", strings.Join(cfg.Slugs(), ", ")), unclear: true}
+	return &pickError{line: fmt.Sprintf("You have logins for %s. Add --org <slug> to say which organization.", strings.Join(cfg.Slugs(), ", ")), kind: pickUnclear}
 }
 
 // migrate turns a stored single login into the list's first login, asking its server which organization the key is
-// in. A key refused, or an address no organization has, drops the login and saves; any other failure changes
-// nothing. It does nothing without a stored single login.
+// in. A key refused, or an address no organization has, drops the login and saves (pickLegacyDropped); a server
+// that can't answer, or answers no organization or one off its base, changes nothing (pickLegacyKept). It does
+// nothing without a stored single login.
 func migrate(ctx context.Context, env Env, cfg *config.Config, cfgPath string) error {
 	legacy := cfg.Legacy
 	if legacy == nil {
@@ -223,17 +240,17 @@ func migrate(ctx context.Context, env Env, cfg *config.Config, cfgPath string) e
 		if err := config.Save(cfgPath, *cfg); err != nil {
 			return fmt.Errorf("could not save %s: %w", cfgPath, err)
 		}
-		return &pickError{line: fmt.Sprintf("Your login to %s no longer works. Run cadre login.", address)}
+		return &pickError{line: fmt.Sprintf("Your login to %s no longer works. Run cadre login.", address), kind: pickLegacyDropped}
 	case err != nil:
-		return &pickError{line: fmt.Sprintf("Could not reach %s to update your login: %s.", address, printable(err.Error()))}
+		return legacyKept(fmt.Sprintf("Could not reach %s to update your login: %s.", address, printable(err.Error())))
 	case me.Organization == nil:
-		return &pickError{line: fmt.Sprintf("%s didn't say which organization this key is for. Nothing was saved.", address)}
+		return legacyKept(fmt.Sprintf("%s didn't say which organization this key is for. Nothing was saved.", address))
 	}
 
 	server := frontDoor(address)
 	organizationURL, ok := acceptedURL(server, me.Organization.Slug, me.Organization.URL)
 	if !ok {
-		return &pickError{line: fmt.Sprintf("%s answered an address outside %s: %s. Nothing was saved.", address, baseOf(address), printable(me.Organization.URL))}
+		return legacyKept(fmt.Sprintf("%s answered an address outside %s: %s. Nothing was saved.", address, baseOf(address), printable(me.Organization.URL)))
 	}
 	cfg.Legacy = nil
 	cfg.Put(server, config.Login{Organization: me.Organization.Slug, URL: organizationURL, APIKey: legacy.APIKey, Email: me.Email})
@@ -241,6 +258,11 @@ func migrate(ctx context.Context, env Env, cfg *config.Config, cfgPath string) e
 		return fmt.Errorf("could not save %s: %w", cfgPath, err)
 	}
 	return nil
+}
+
+// legacyKept is migrate's refusal when it kept a stored single login it could not update: line, then how to drop it.
+func legacyKept(line string) error {
+	return &pickError{line: line + "\nRun cadre logout to remove it.", kind: pickLegacyKept}
 }
 
 // frontDoor is the www address of the domain address is on: https://colette.usecadre.app gives
