@@ -1,8 +1,10 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/djeusette/cadre_cli/internal/config"
@@ -39,7 +41,7 @@ func TestSaveWritesPrivateFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got != want {
+	if got.URL != want.URL || got.APIKey != want.APIKey || got.Email != want.Email {
 		t.Errorf("Load = %+v, want %+v", got, want)
 	}
 }
@@ -49,7 +51,7 @@ func TestLoadMissingFileIsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if got != (config.Config{}) {
+	if !reflect.DeepEqual(got, config.Config{}) {
 		t.Errorf("got %+v, want zero Config", got)
 	}
 }
@@ -72,5 +74,153 @@ func TestBaseURLIsTheStoredURL(t *testing.T) {
 	}
 	if got := config.BaseURL(config.Config{}); got != "" {
 		t.Errorf("none stored: got %q", got)
+	}
+}
+
+func TestPathUsesCadreConfigDir(t *testing.T) {
+	got, err := config.Path(getenvFrom(map[string]string{"CADRE_CONFIG_DIR": "/c", "XDG_CONFIG_HOME": "/x", "HOME": "/h"}))
+	if err != nil || got != "/c/config.json" {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+func writeFile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadReadsALegacySingleLogin(t *testing.T) {
+	path := writeFile(t, `{"url":"https://x.test","api_key":"cadre_abc","email":"a@b.c"}`)
+
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := &config.Login{URL: "https://x.test", APIKey: "cadre_abc", Email: "a@b.c"}
+	if !reflect.DeepEqual(got.Legacy, want) {
+		t.Errorf("Legacy = %+v, want %+v", got.Legacy, want)
+	}
+	if len(got.Logins) != 0 {
+		t.Errorf("Logins = %+v, want none", got.Logins)
+	}
+}
+
+func TestLoadIgnoresOldKeysBesideLogins(t *testing.T) {
+	path := writeFile(t, `{"url":"https://x.test","api_key":"cadre_abc","logins":[{"organization":"colette","url":"https://colette.x.test","api_key":"k","email":"a@b.c"}]}`)
+
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Legacy != nil {
+		t.Errorf("Legacy = %+v, want nil", got.Legacy)
+	}
+	if len(got.Logins) != 1 {
+		t.Errorf("Logins = %+v, want one", got.Logins)
+	}
+}
+
+func TestSaveWritesOnlyTheNewShape(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := config.Config{
+		Server: "https://www.x.test",
+		Logins: []config.Login{{Organization: "colette", URL: "https://colette.x.test", APIKey: "k", Email: "a@b.c"}},
+		Legacy: &config.Login{URL: "https://old.test", APIKey: "old"},
+	}
+	if err := config.Save(path, c); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(data, &keys); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys["server"] == nil || keys["logins"] == nil {
+		t.Errorf("keys = %v, want only server and logins", keys)
+	}
+
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Server != c.Server || !reflect.DeepEqual(got.Logins, c.Logins) || got.Legacy != nil {
+		t.Errorf("Load = %+v", got)
+	}
+}
+
+func TestFindAndSlugs(t *testing.T) {
+	c := config.Config{Logins: []config.Login{{Organization: "mosh"}, {Organization: "colette", APIKey: "k"}}}
+
+	if l, ok := c.Find("colette"); !ok || l.APIKey != "k" {
+		t.Errorf("Find(colette) = %+v, %v", l, ok)
+	}
+	if _, ok := c.Find("nope"); ok {
+		t.Error("Find(nope) found a login")
+	}
+	if got := c.Slugs(); !reflect.DeepEqual(got, []string{"colette", "mosh"}) {
+		t.Errorf("Slugs = %v", got)
+	}
+}
+
+func TestPutReplacesTheSameOrganization(t *testing.T) {
+	c := config.Config{Server: "https://www.x.test", Logins: []config.Login{
+		{Organization: "colette", APIKey: "old"}, {Organization: "mosh", APIKey: "m"},
+	}}
+
+	replaced := c.Put("https://www.x.test", config.Login{Organization: "colette", APIKey: "new"})
+
+	if replaced {
+		t.Error("replaced = true, want false: the server is the same")
+	}
+	if len(c.Logins) != 2 {
+		t.Fatalf("Logins = %+v, want two", c.Logins)
+	}
+	if l, _ := c.Find("colette"); l.APIKey != "new" {
+		t.Errorf("colette key = %q, want new", l.APIKey)
+	}
+	if l, _ := c.Find("mosh"); l.APIKey != "m" {
+		t.Errorf("mosh key = %q, want m", l.APIKey)
+	}
+}
+
+func TestPutAddsANewOrganization(t *testing.T) {
+	c := config.Config{Server: "https://www.x.test", Logins: []config.Login{{Organization: "colette"}}}
+
+	c.Put("https://www.x.test", config.Login{Organization: "mosh"})
+
+	if got := c.Slugs(); !reflect.DeepEqual(got, []string{"colette", "mosh"}) {
+		t.Errorf("Slugs = %v", got)
+	}
+}
+
+func TestPutToAnotherServerReplacesTheList(t *testing.T) {
+	c := config.Config{Server: "https://www.x.test", Logins: []config.Login{{Organization: "colette"}, {Organization: "mosh"}}}
+
+	replaced := c.Put("https://www.y.test", config.Login{Organization: "acme"})
+
+	if !replaced {
+		t.Error("replaced = false, want true")
+	}
+	if c.Server != "https://www.y.test" || !reflect.DeepEqual(c.Slugs(), []string{"acme"}) {
+		t.Errorf("config = %+v", c)
+	}
+}
+
+func TestPutOnAnEmptyConfigReplacesNothing(t *testing.T) {
+	var c config.Config
+
+	if c.Put("https://www.x.test", config.Login{Organization: "colette"}) {
+		t.Error("replaced = true, want false")
+	}
+	if c.Server != "https://www.x.test" || len(c.Logins) != 1 {
+		t.Errorf("config = %+v", c)
 	}
 }

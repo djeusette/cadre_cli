@@ -122,7 +122,7 @@ func TestLoginSavesKeyAfterApproval(t *testing.T) {
 	if len(h.opened) != 1 || h.opened[0] != uri {
 		t.Errorf("opened = %v", h.opened)
 	}
-	if got := h.load(t); got != (config.Config{URL: srv.URL, APIKey: "cadre_abc", Email: "ada@colette.club"}) {
+	if got := h.load(t); got.URL != srv.URL || got.APIKey != "cadre_abc" || got.Email != "ada@colette.club" {
 		t.Errorf("config = %+v", got)
 	}
 	if strings.Contains(h.out.String()+h.errb.String(), "cadre_abc") {
@@ -640,7 +640,7 @@ func TestLoginOnAnotherServerReplacesTheStoredURL(t *testing.T) {
 	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if got := h.load(t); got != (config.Config{URL: srv.URL, APIKey: "cadre_new", Email: "ada@colette.club"}) {
+	if got := h.load(t); got.URL != srv.URL || got.APIKey != "cadre_new" || got.Email != "ada@colette.club" {
 		t.Errorf("config = %+v", got)
 	}
 }
