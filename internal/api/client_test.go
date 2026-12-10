@@ -1636,3 +1636,32 @@ func TestRepositoriesByFullNameReportsAnUnreachableServer(t *testing.T) {
 		t.Errorf("err = %v, want a transport error", err)
 	}
 }
+
+func TestRenameAppReportsAnUnreachableServer(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	c := &api.Client{BaseURL: srv.URL, APIKey: "cadre_secret", UserAgent: "cadre-cli/test"}
+	srv.Close()
+
+	_, err := c.RenameApp(context.Background(), "kinfield", "linear", "kinfield-family")
+
+	var status *api.StatusError
+	if err == nil || errors.As(err, &status) {
+		t.Errorf("err = %v, want a transport error", err)
+	}
+}
+
+func TestRenameAppEscapesTheAppsName(t *testing.T) {
+	var path string
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		w.WriteHeader(200)
+		io.WriteString(w, `{"repo":"kinfield","platform":"fly","name":"x","former_names":[]}`)
+	})
+
+	if _, err := c.RenameApp(context.Background(), "kinfield", "a/b", "x"); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if want := "/api/repositories/kinfield/apps/a%2Fb/name"; path != want {
+		t.Errorf("path = %s, want %s", path, want)
+	}
+}
