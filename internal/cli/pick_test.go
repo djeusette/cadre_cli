@@ -186,8 +186,12 @@ func TestBadOrgIsAUsageError(t *testing.T) {
 		{"two dashes in a row", []string{"whoami", "--org", "co--lette"}, nil, orgLine},
 		{"a dash at the end", []string{"whoami", "--org", "colette-"}, nil, orgLine},
 		{"one character", []string{"whoami", "--org", "c"}, nil, orgLine},
+		{"a dash at the start", []string{"whoami", "--org=-colette"}, nil, orgLine},
+		{"forty-one characters", []string{"whoami", "--org", strings.Repeat("a", 41)}, nil, orgLine},
 		{"an address", []string{"whoami", "--org", "colette.usecadre.app"}, nil, orgLine},
 		{"CADRE_ORG", []string{"whoami"}, map[string]string{"CADRE_ORG": "co--lette"},
+			"CADRE_ORG must be an organization's address name, such as colette.\n"},
+		{"CADRE_ORG with a dash at the start", []string{"whoami"}, map[string]string{"CADRE_ORG": "-colette"},
 			"CADRE_ORG must be an organization's address name, such as colette.\n"},
 	}
 	for _, tt := range tests {
@@ -879,6 +883,109 @@ func TestLegacyLoginAtAnIPAddressHasNoBaseDomain(t *testing.T) {
 		t.Errorf("code = %d, want 1", code)
 	}
 	if want := "http://127.0.0.1:4000 answered an address outside 127.0.0.1: http://colette.0.0.1:4000. Nothing was saved.\n" + msgRemoveLegacy; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if after := readConfig(t, h); string(after) != string(before) {
+		t.Errorf("file = %s, want it untouched", after)
+	}
+}
+
+func TestAnOrganizationNameInShapeIsLookedUp(t *testing.T) {
+	for _, slug := range []string{"ab", "9lives", "a-b", strings.Repeat("a", 40)} {
+		t.Run(slug, func(t *testing.T) {
+			f := newFakeCadre(t, answerMe)
+			h := pickHarness(t, f, withLogins("colette"), nil)
+
+			if code := cli.Run([]string{"whoami", "--org", slug}, h.deps); code != 1 {
+				t.Errorf("code = %d, want 1", code)
+			}
+			if want := "No login for " + slug + " on this computer. Run cadre login --org " + slug + ".\n"; h.errb.String() != want {
+				t.Errorf("stderr = %q, want %q", h.errb, want)
+			}
+		})
+	}
+}
+
+func TestAnAnswerInAnotherCaseIsFollowing(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/repositories" && r.Host == "colette.cadre.test" {
+			writeJSON(w, 200, `{"repositories":[{"name":"Colette-API","full_name":"Colette-Club/Colette-API","code_host":"github"}]}`)
+			return
+		}
+		if r.URL.Path == "/api/repositories" {
+			followedBy(t, nil, nil)(w, r)
+			return
+		}
+		answerMe(w, r)
+	})
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Using colette: it follows colette-club/colette-api.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+func TestAServerFailureNamesTheAddressWithoutItsTrailingSlash(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, followedBy(t, nil, nil))
+	cfg := withLogins("colette", "northwind")
+	cfg.Logins[1].URL += "/"
+	h := pickHarness(t, f, cfg, nil)
+	h.deps.HTTP = &http.Client{Transport: failingFor{next: h.deps.HTTP.Transport, hosts: []string{"northwind.cadre.test"}}}
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "Could not complete the request to http://northwind.cadre.test: "; !strings.HasPrefix(h.errb.String(), want) {
+		t.Errorf("stderr = %q, want it to start with %q", h.errb, want)
+	}
+}
+
+func TestALegacyLoginAddressIsTrimmedOfItsTrailingSlash(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 401, `{"error":"unauthorized"}`) })
+	h := pickHarness(t, f, nil, nil)
+	writeConfig(t, h, `{"url":"http://colette.cadre.test/","api_key":"cadre_old","email":"ada@colette.club"}`)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "Your login to http://colette.cadre.test no longer works. Run cadre login.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := f.all(); len(got) != 1 || got[0].path != "/api/me" {
+		t.Errorf("requests = %v, want one for /api/me", got)
+	}
+}
+
+func TestALegacyLoginAskIdentifiesThisCLI(t *testing.T) {
+	var agent string
+	f := newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		agent = r.UserAgent()
+		writeJSON(w, 401, `{"error":"unauthorized"}`)
+	})
+	h := pickHarness(t, f, nil, nil)
+	writeConfig(t, h, legacyColette)
+
+	cli.Run([]string{"whoami"}, h.deps)
+
+	if want := "cadre-cli/" + h.deps.Version; agent != want {
+		t.Errorf("User-Agent = %q, want %q", agent, want)
+	}
+}
+
+func TestALegacyLoginOnAHostWithAnEmptyBaseIsRefused(t *testing.T) {
+	f := newFakeCadre(t, meWithOrganization("colette", "http://colette.cadre.test"))
+	h := pickHarness(t, f, nil, nil)
+	before := writeConfig(t, h, `{"url":"http://colette.","api_key":"cadre_old","email":"ada@colette.club"}`)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "http://colette. answered an address outside colette.: http://colette.cadre.test. Nothing was saved.\n" + msgRemoveLegacy; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
 	if after := readConfig(t, h); string(after) != string(before) {

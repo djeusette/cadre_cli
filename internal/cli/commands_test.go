@@ -396,6 +396,21 @@ func TestLoginWithURLToAnotherServerReplacesTheListAndSaysSo(t *testing.T) {
 	}
 }
 
+func TestLoginJSONSaysItReplacesTheListOnStderr(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.test")))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"login", "--json", "--url", "http://www.cadre.test"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if !strings.Contains(h.errb.String(), "This replaces your logins to https://www.usecadre.app.\n") {
+		t.Errorf("stderr = %q, want the replace line", h.errb)
+	}
+	if strings.Contains(h.out.String(), "This replaces") || !json.Valid([]byte(h.out.String())) {
+		t.Errorf("stdout = %q, want only JSON", h.out)
+	}
+}
+
 func TestLoginWithAnOrganizationsURLKeepsTheOtherLogins(t *testing.T) {
 	for _, args := range [][]string{
 		{"login", "--url", "https://colette.usecadre.app"},
@@ -1201,7 +1216,7 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	for _, args := range [][]string{{"login", "--url"}, {"login", srv.URL}, {"login", "--url", srv.URL, "extra"}} {
+	for _, args := range [][]string{{"login", "--url"}, {"login", srv.URL}, {"login", "--url", srv.URL, "extra"}, {"login", "--url=" + srv.URL, "extra"}} {
 		h := newHarness(t, srv, nil, nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageLogin {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
