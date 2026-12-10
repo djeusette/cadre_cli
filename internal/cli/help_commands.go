@@ -32,8 +32,8 @@ var helpSections = []helpSection{
 				name:    "login",
 				summary: "Sign in to an organization from your browser",
 				forms:   []string{"[--org <slug>]"},
-				about: `Opens the approval page on https://www.usecadre.app, or on the server this
-folder's config stores. Once you approve, cadre adds that organization's login
+				about: `Opens the approval page on https://www.usecadre.app, or on the server your
+config file stores. Once you approve, cadre adds that organization's login
 and a personal API key to ~/.config/cadre/config.json. --org names the
 organization to sign in to; without it, the browser asks. Run it again to sign
 in to another organization. The key is named after this computer, as Cadre's

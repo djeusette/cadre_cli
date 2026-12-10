@@ -61,12 +61,11 @@ Add `--json` to any command for machine-readable output.
 
 ## Configuration
 
-`~/.config/cadre/config.json` (mode 0600) holds one login per organization, on `usecadre.app`. A command uses, in order: `--org <slug>`, `CADRE_ORG`, the only login, the organization of the repo the folder's git `origin` names (each is asked), else it fails listing yours. `CADRE_CONFIG_DIR` moves the config folder, as `GH_CONFIG_DIR` does for `gh`. `CADRE_URL` is ignored: a command talks to its login's server only.
+`~/.config/cadre/config.json` (mode 0600) holds one login per organization, on `usecadre.app` or a dev server (see Development). A command uses, in order: `--org <slug>`, `CADRE_ORG`, the only login, the organization of the repo the folder's git `origin` names (each login's server is asked whether its organization follows that repo), else it fails listing yours. `CADRE_CONFIG_DIR` moves the config folder, as `GH_CONFIG_DIR` does for `gh`. `CADRE_URL` is ignored: a command talks to its login's server only.
 
 ## Development
 
-Releases are built by GoReleaser when a `v*` tag is pushed. Only a dev server needs `--url`, with its own config folder:
-
+GoReleaser builds releases when a `v*` tag is pushed. Only a dev server needs `--url`, with its own config folder:
 ```bash
 gofmt -l . && go vet ./... && go test ./...
 CADRE_CONFIG_DIR=~/.config/cadre-dev cadre login --url http://www.cadre.localhost:4000

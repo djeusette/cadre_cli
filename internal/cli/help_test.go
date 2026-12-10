@@ -644,7 +644,7 @@ func TestLoginHelpNamesOrgAndNeverURL(t *testing.T) {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
 	out := squashed(h.out.String())
-	for _, want := range []string{"cadre login [--org <slug>]", "https://www.usecadre.app", "this folder's config", "the browser asks"} {
+	for _, want := range []string{"cadre login [--org <slug>]", "https://www.usecadre.app", "the server your config file stores", "the browser asks"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("login help doesn't say %q:\n%s", want, out)
 		}
