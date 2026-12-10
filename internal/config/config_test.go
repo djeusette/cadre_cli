@@ -71,15 +71,6 @@ func TestPathHonorsXDG(t *testing.T) {
 	}
 }
 
-func TestBaseURLIsTheStoredURL(t *testing.T) {
-	if got := config.BaseURL(config.Config{Server: "https://cfg.test/"}); got != "https://cfg.test" {
-		t.Errorf("stored: got %q", got)
-	}
-	if got := config.BaseURL(config.Config{}); got != "" {
-		t.Errorf("none stored: got %q", got)
-	}
-}
-
 func TestPathUsesCadreConfigDir(t *testing.T) {
 	got, err := config.Path(getenvFrom(map[string]string{"CADRE_CONFIG_DIR": "/c", "XDG_CONFIG_HOME": "/x", "HOME": "/h"}))
 	if err != nil || got != "/c/config.json" {

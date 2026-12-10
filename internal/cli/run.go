@@ -53,7 +53,7 @@ func Run(args []string, env Env) int {
 
 	switch args[0] {
 	case "login":
-		return runLogin(env, asJSON, args[1:])
+		return runLogin(env, asJSON, org, args[1:])
 	case "whoami":
 		return runCommand(env, asJSON, org, "whoami", args[1:], 0, whoami)
 	case "status":

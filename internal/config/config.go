@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 )
 
 // Login is one organization's stored sign-in.
@@ -145,9 +144,4 @@ func Save(path string, c Config) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
-}
-
-// BaseURL is the stored server, without a trailing slash, or "" before any login.
-func BaseURL(c Config) string {
-	return strings.TrimRight(c.Server, "/")
 }

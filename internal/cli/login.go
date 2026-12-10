@@ -14,37 +14,111 @@ import (
 
 const (
 	defaultPollInterval = 2 * time.Second
+	defaultServer       = "https://www.usecadre.app"
 	msgBadURL           = "--url must be an http:// or https:// URL with a host, such as https://cadre.example.com."
 )
 
-// runLogin dispatches `login --url <url>` or `login --url=<url>`. The URL is required:
-// it is the server to sign in to, and login stores it for every other command.
-func runLogin(env Env, asJSON bool, args []string) int {
-	raw, ok := loginURLArg(args)
-	if !ok {
-		return usageError(env, "login")
-	}
-	serverURL, ok := parseServerURL(raw)
-	if !ok {
-		fmt.Fprintln(env.Stderr, msgBadURL)
-		return 2
+// runLogin dispatches `login`, `login --url <url>` or `login --url=<url>`. It signs in to the organization org names,
+// or the one picked in the browser, on the server loginServerURL chooses, and adds that organization's login to the
+// list.
+func runLogin(env Env, asJSON bool, org string, args []string) int {
+	given, org, code := loginTarget(env, org, args)
+	if code != 0 {
+		return code
 	}
 	cfgPath, cfg, err := loadConfig(env)
 	if err != nil {
 		return fail(env, err)
 	}
-	return login(context.Background(), newSession(env, asJSON, cfgPath, cfg, config.Login{URL: serverURL}), nil)
+	ctx := context.Background()
+	if err := migrate(ctx, env, &cfg, cfgPath); err != nil && !legacyDropped(err, cfg) {
+		return failPick(env, err)
+	}
+
+	server := loginServerURL(cfg, given)
+	s := newSession(env, asJSON, cfgPath, cfg, config.Login{URL: server})
+	if cfg.Server != server && len(cfg.Logins) > 0 {
+		fmt.Fprintf(s.progress(), "This replaces your logins to %s.\n", cfg.Server)
+	}
+	return login(ctx, s, org)
 }
 
-func loginURLArg(args []string) (string, bool) {
+// loginTarget reads login's arguments: the server --url names, if any, and the organization to sign in to. An
+// organization's address, such as https://colette.usecadre.app, names the www server of its domain and the
+// organization; a --org that names another is a usage error. A non-zero code means a usage error was printed.
+func loginTarget(env Env, org string, args []string) (server, organization string, code int) {
+	raw, hasURL, ok := loginURLArg(args)
 	switch {
-	case len(args) == 2 && args[0] == "--url":
-		return args[1], true
-	case len(args) == 1 && strings.HasPrefix(args[0], "--url="):
-		return strings.TrimPrefix(args[0], "--url="), true
-	default:
-		return "", false
+	case !ok:
+		return "", "", usageError(env, "login")
+	case org != "" && !shapedSlug(org):
+		return "", "", failPick(env, badOrg("--org"))
+	case !hasURL:
+		return "", org, 0
 	}
+	serverURL, ok := parseServerURL(raw)
+	if !ok {
+		fmt.Fprintln(env.Stderr, msgBadURL)
+		return "", "", 2
+	}
+	server, implied := organizationAddress(serverURL)
+	switch {
+	case implied == "":
+		return server, org, 0
+	case org != "" && org != implied:
+		fmt.Fprintf(env.Stderr, "--org %s and --url %s name different organizations.\n", org, raw)
+		return "", "", 2
+	}
+	return server, implied, 0
+}
+
+// loginURLArg reads no arguments, `--url <url>` or `--url=<url>`, and says whether a URL was given.
+func loginURLArg(args []string) (raw string, hasURL, ok bool) {
+	switch {
+	case len(args) == 0:
+		return "", false, true
+	case len(args) == 2 && args[0] == "--url":
+		return args[1], true, true
+	case len(args) == 1 && strings.HasPrefix(args[0], "--url="):
+		return strings.TrimPrefix(args[0], "--url="), true, true
+	default:
+		return "", false, false
+	}
+}
+
+// organizationAddress reads address as an organization's: when its host's first label is shaped like a slug and isn't
+// www, and the rest of the host is a domain, it returns that domain's www server and the slug. Any other address is
+// returned as given, naming no organization.
+func organizationAddress(address string) (server, slug string) {
+	u, err := url.Parse(address)
+	if err != nil {
+		return address, ""
+	}
+	host := strings.ToLower(u.Hostname())
+	base, ok := baseDomain(host)
+	first, _, _ := strings.Cut(host, ".")
+	if !ok || first == "www" || !shapedSlug(first) {
+		return address, ""
+	}
+	return u.Scheme + "://" + withPort("www."+base, u.Port()), first
+}
+
+// loginServerURL is the server login signs in on: the one --url gave, else the stored one, else www.usecadre.app.
+func loginServerURL(cfg config.Config, given string) string {
+	switch {
+	case given != "":
+		return given
+	case cfg.Server != "":
+		return cfg.Server
+	}
+	return defaultServer
+}
+
+// legacyDropped reports whether migrate's err says only that it dropped a stored single login whose key or address
+// no longer works, which this login replaces.
+func legacyDropped(err error, cfg config.Config) bool {
+	var pick *pickError
+	return errors.As(err, &pick) && cfg.Legacy == nil
 }
 
 // parseServerURL accepts an absolute http(s) URL with a host and no credentials, query or
@@ -59,44 +133,72 @@ func parseServerURL(raw string) (string, bool) {
 	return strings.TrimRight(raw, "/"), ok
 }
 
-func login(ctx context.Context, s *session, _ []string) int {
-	started, err := s.client.StartLogin(ctx, computerName(s.env), "")
-	if err != nil {
-		return s.failAPI(err)
-	}
-
-	out := s.progress()
-	fmt.Fprintf(out, "Opening %s in your browser.\n", started.VerificationURI)
-	fmt.Fprintf(out, "Check that the page shows this code: %s\n", started.UserCode)
-	s.openBrowser(started.VerificationURI)
-
-	redeemed, err := pollForApproval(ctx, s, started)
+func login(ctx context.Context, s *session, org string) int {
+	started, err := s.client.StartLogin(ctx, computerName(s.env), org)
 	switch {
-	case errors.Is(err, api.ErrExpired), errors.Is(err, api.ErrNotFound):
-		fmt.Fprintf(s.env.Stderr, "The code expired. Run cadre login --url %s again.\n", s.baseURL)
+	case errors.Is(err, api.ErrOrganizationNotFound):
+		fmt.Fprintf(s.env.Stderr, "No organization %s at %s.\n", org, s.baseURL)
 		return 1
 	case err != nil:
 		return s.failAPI(err)
 	}
 
-	s.cfg.Put(s.baseURL, config.Login{Organization: organizationSlug(redeemed), URL: s.baseURL, APIKey: redeemed.APIKey, Email: redeemed.Email})
-	if err := config.Save(s.cfgPath, s.cfg); err != nil {
-		return fail(s.env, fmt.Errorf("could not save %s: %w", s.cfgPath, err))
+	out := s.progress()
+	fmt.Fprintf(out, "Opening %s in your browser.\n", printable(started.VerificationURI))
+	fmt.Fprintf(out, "Check that the page shows this code: %s\n", printable(started.UserCode))
+	s.openBrowser(started.VerificationURI)
+
+	redeemed, err := pollForApproval(ctx, s, started)
+	switch {
+	case errors.Is(err, api.ErrExpired), errors.Is(err, api.ErrNotFound):
+		fmt.Fprintln(s.env.Stderr, expiredLine(org))
+		return 1
+	case err != nil:
+		return s.failAPI(err)
 	}
 
-	if s.asJSON {
-		return printJSON(s, map[string]string{"email": redeemed.Email, "url": s.baseURL})
+	who, err := acceptedAnswer(s.baseURL, redeemed)
+	if err != nil {
+		return fail(s.env, err)
 	}
-	fmt.Fprintf(s.env.Stdout, "Signed in as %s.\n", redeemed.Email)
-	return 0
+	if err := saveLogin(s, config.Login{Organization: who.slug, URL: who.url, APIKey: redeemed.APIKey, Email: redeemed.Email}); err != nil {
+		return fail(s.env, err)
+	}
+	return printSignedIn(s, who)
 }
 
-// organizationSlug is the organization redeem named, or "" when the server named none.
-func organizationSlug(redeemed api.Redeemed) string {
-	if redeemed.Organization == nil {
-		return ""
+// expiredLine tells how to start again, with the same --org.
+func expiredLine(org string) string {
+	if org == "" {
+		return "The code expired. Run cadre login again."
 	}
-	return redeemed.Organization.Slug
+	return fmt.Sprintf("The code expired. Run cadre login --org %s again.", org)
+}
+
+// acceptedAnswer is who redeem signed in, when it names an organization whose address is on server's domain.
+func acceptedAnswer(server string, redeemed api.Redeemed) (signedIn, error) {
+	organization := redeemed.Organization
+	if organization == nil {
+		return signedIn{}, fmt.Errorf("%s didn't say which organization this key is for. Nothing was saved.", server)
+	}
+	address, ok := acceptedURL(server, organization.Slug, organization.URL)
+	if !ok {
+		return signedIn{}, fmt.Errorf("%s answered an address outside %s: %s. Nothing was saved.", server, baseOf(server), printable(organization.URL))
+	}
+	return signedIn{email: redeemed.Email, url: address, slug: organization.Slug, name: organization.Name}, nil
+}
+
+// saveLogin adds l to the config as it is on disk now, so a login another cadre saved while this one waited stays.
+func saveLogin(s *session, l config.Login) error {
+	cfg, err := config.Load(s.cfgPath)
+	if err != nil {
+		return err
+	}
+	cfg.Put(s.baseURL, l)
+	if err := config.Save(s.cfgPath, cfg); err != nil {
+		return fmt.Errorf("could not save %s: %w", s.cfgPath, err)
+	}
+	return nil
 }
 
 // openBrowser opens uri only when it points at the server the CLI is talking to,
@@ -107,7 +209,7 @@ func (s *session) openBrowser(uri string) {
 		return
 	}
 	if !sameServer(uri, s.baseURL) {
-		fmt.Fprintf(s.env.Stderr, "Not opening an unexpected URL: %s\n", uri)
+		fmt.Fprintf(s.env.Stderr, "Not opening an unexpected URL: %s\n", printable(uri))
 		return
 	}
 	_ = s.env.OpenBrowser(uri)

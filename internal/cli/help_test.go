@@ -455,7 +455,7 @@ func TestWrongArgumentsPrintThatCommandsUsage(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"login"}, usageLogin},
+		{[]string{"login", "extra"}, usageLogin},
 		{[]string{"whoami", "extra"}, usageWhoami},
 		{[]string{"status", "wish-reminders", "extra"}, usageStatus},
 		{[]string{"project", "create"}, usageProjectCreate},

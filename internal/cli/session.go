@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/djeusette/cadre_cli/internal/api"
 	"github.com/djeusette/cadre_cli/internal/config"
@@ -122,9 +123,20 @@ func (s *session) failAPI(err error) int {
 			fmt.Fprintf(s.env.Stderr, "%s: %s\n", fe.Path, fe.Message)
 		}
 	default:
-		fmt.Fprintf(s.env.Stderr, "Could not complete the request to %s: %v\n", s.baseURL, err)
+		fmt.Fprintf(s.env.Stderr, "Could not complete the request to %s: %s\n", s.baseURL, printable(err.Error()))
 	}
 	return 1
+}
+
+// printable is text without control or format characters, such as an escape sequence's ESC or a bidi override, so
+// text a server sent can't drive the terminal or reorder what it shows.
+func printable(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 // tryAgain says when to retry, or only that it can be retried when the server did not say.

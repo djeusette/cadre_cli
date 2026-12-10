@@ -132,60 +132,107 @@ func writeJSON(w http.ResponseWriter, status int, body string) {
 	io.WriteString(w, body)
 }
 
-func loginServer(t *testing.T, expiresIn int, redeem func(n int, w http.ResponseWriter)) (*httptest.Server, *int32) {
-	t.Helper()
-	return loginServerWithURI(t, expiresIn, func(base string) string { return base + "/cli/authorize?code=ABCD-EFGH" }, redeem)
+// signIn is a fake Cadre that answers cadre login on any address, through hostClient. A start, whose body it keeps,
+// answers a code whose verification URI uriFor makes from the start's own https address; redeem answers each poll,
+// numbered from 1; me, when set, answers GET /api/me.
+type signIn struct {
+	*fakeCadre
+	polls  int32
+	me     func(w http.ResponseWriter)
+	mu     sync.Mutex
+	starts []string
 }
 
-func loginServerWithURI(t *testing.T, expiresIn int, uriFor func(base string) string, redeem func(n int, w http.ResponseWriter)) (*httptest.Server, *int32) {
+func newSignIn(t *testing.T, expiresIn int, uriFor func(base string) string, redeem func(n int, w http.ResponseWriter)) *signIn {
 	t.Helper()
-	var polls int32
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/cli/logins":
-			writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+uriFor(srv.URL)+`","expires_in":`+strconv.Itoa(expiresIn)+`,"interval":2}`)
-		case "/api/cli/logins/redeem":
-			redeem(int(atomic.AddInt32(&polls, 1)), w)
+	s := &signIn{}
+	s.fakeCadre = newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/cli/logins":
+			body, _ := io.ReadAll(r.Body)
+			s.mu.Lock()
+			s.starts = append(s.starts, string(body))
+			s.mu.Unlock()
+			writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+uriFor("https://"+r.Host)+
+				`","expires_in":`+strconv.Itoa(expiresIn)+`,"interval":2}`)
+		case r.URL.Path == "/api/cli/logins/redeem":
+			redeem(int(atomic.AddInt32(&s.polls, 1)), w)
+		case r.URL.Path == "/api/me" && s.me != nil:
+			s.me(w)
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &polls
+	})
+	return s
 }
 
-func expiredCopy(url string) string {
-	return "The code expired. Run cadre login --url " + url + " again."
+// loginServer is a signIn whose code page is on the start's own address.
+func loginServer(t *testing.T, expiresIn int, redeem func(n int, w http.ResponseWriter)) *signIn {
+	t.Helper()
+	return newSignIn(t, expiresIn, onCodePage, redeem)
 }
+
+func onCodePage(base string) string { return base + "/cli/authorize?code=ABCD-EFGH" }
+
+// startBodies lists the bodies of the starts s got, in order.
+func (s *signIn) startBodies() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.starts)
+}
+
+// approved is redeem's answer for a key, cadre_new, in the organization slug, named name, at url.
+func approved(slug, name, url string) string {
+	return `{"api_key":"cadre_new","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z",` +
+		`"organization":{"slug":"` + slug + `","name":"` + name + `","url":"` + url + `"}}`
+}
+
+var approvedColette = approved("colette", "Colette", "https://colette.usecadre.app")
+
+func answering(body string) func(int, http.ResponseWriter) {
+	return func(_ int, w http.ResponseWriter) { writeJSON(w, 200, body) }
+}
+
+// usecadre is a config on https://www.usecadre.app with a login to each organization slugs names, keyed cadre_<slug>.
+func usecadre(slugs ...string) *config.Config {
+	cfg := &config.Config{Server: "https://www.usecadre.app"}
+	for _, slug := range slugs {
+		cfg.Logins = append(cfg.Logins, config.Login{Organization: slug, URL: "https://" + slug + ".usecadre.app", APIKey: "cadre_" + slug, Email: "ada@" + slug + ".test"})
+	}
+	return cfg
+}
+
+const (
+	wwwCodePage   = "https://www.usecadre.app/cli/authorize?code=ABCD-EFGH"
+	wwwCodeLines  = "Opening " + wwwCodePage + " in your browser.\nCheck that the page shows this code: ABCD-EFGH\n"
+	msgExpired    = "The code expired. Run cadre login again.\n"
+	signedInAsAda = "Signed in to Colette (colette.usecadre.app) as ada@colette.club.\n"
+)
 
 func TestLoginSavesKeyAfterApproval(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(n int, w http.ResponseWriter) {
+	s := loginServer(t, 600, func(n int, w http.ResponseWriter) {
 		if n < 3 {
 			writeJSON(w, 202, `{"status":"pending"}`)
 			return
 		}
-		writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z",`+
-			`"organization":{"slug":"colette","name":"Colette","url":"https://colette.usecadre.app"}}`)
+		writeJSON(w, 200, approvedColette)
 	})
-	h := newHarness(t, srv, nil, nil)
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	uri := srv.URL + "/cli/authorize?code=ABCD-EFGH"
-	wantOut := "Opening " + uri + " in your browser.\nCheck that the page shows this code: ABCD-EFGH\nSigned in as ada@colette.club.\n"
-	if h.out.String() != wantOut {
-		t.Errorf("stdout = %q, want %q", h.out, wantOut)
+	if want := wwwCodeLines + signedInAsAda; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
-	if len(h.opened) != 1 || h.opened[0] != uri {
+	if len(h.opened) != 1 || h.opened[0] != wwwCodePage {
 		t.Errorf("opened = %v", h.opened)
 	}
-	want := []config.Login{{Organization: "colette", URL: srv.URL, APIKey: "cadre_abc", Email: "ada@colette.club"}}
-	if got := h.load(t); got.Server != srv.URL || !slices.Equal(got.Logins, want) {
+	want := []config.Login{{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
 		t.Errorf("config = %+v", got)
 	}
-	if strings.Contains(h.out.String()+h.errb.String(), "cadre_abc") {
+	if strings.Contains(h.out.String()+h.errb.String(), "cadre_new") {
 		t.Error("key was printed")
 	}
 	if len(h.sleeps) != 3 || h.sleeps[0] != 2*time.Second {
@@ -206,29 +253,442 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 	}
 }
 
-func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
-	approve := func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"k","email":"ada@colette.club","expires_at":"x"}`)
+func TestLoginDefaultsToWww(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
+	want := []string{"https://www.usecadre.app/api/cli/logins", "https://www.usecadre.app/api/cli/logins/redeem"}
+	if got := requested(h.deps.HTTP); !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+	if got := h.load(t).Server; got != "https://www.usecadre.app" {
+		t.Errorf("server = %q", got)
+	}
+}
+
+func TestLoginPrintsJSON(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"--json", "login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := `{"email":"ada@colette.club","url":"https://colette.usecadre.app","organization":{"slug":"colette","name":"Colette"}}` + "\n"
+	if h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	if h.errb.String() != wwwCodeLines {
+		t.Errorf("stderr = %q, want %q", h.errb, wwwCodeLines)
+	}
+}
+
+func TestLoginWithOrgSendsIt(t *testing.T) {
+	for _, args := range [][]string{
+		{"login", "--org", "colette"},
+		{"--org=colette", "login"},
+		{"login", "--org", "colette", "--url", "https://www.usecadre.app"},
+	} {
+		s := loginServer(t, 600, answering(approvedColette))
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+
+		if code := cli.Run(args, h.deps); code != 0 {
+			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
+		}
+		if got := s.startBodies(); !slices.Equal(got, []string{`{"organization":"colette"}`}) {
+			t.Errorf("%q: starts = %q", args, got)
+		}
+	}
+
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if got := s.startBodies(); !slices.Equal(got, []string{""}) {
+		t.Errorf("without --org: starts = %q, want one with no body", got)
+	}
+}
+
+func TestLoginRefusesAnOrgOutOfShape(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login", "--org", "Colette"}, h.deps); code != 2 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "--org must be an organization's address name, such as colette.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := s.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+}
+
+func TestLoginAddsALoginAndKeepsTheOthers(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "https://northwind.usecadre.app")))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette"), nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := wwwCodeLines + "Signed in to Northwind (northwind.usecadre.app) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	want := []config.Login{
+		usecadre("colette").Logins[0],
+		{Organization: "northwind", URL: "https://northwind.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+	}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+	for _, v := range s.all() {
+		if v.auth != "" {
+			t.Errorf("%s%s got Authorization %q", v.host, v.path, v.auth)
+		}
+	}
+}
+
+func TestLoginToTheSameOrganizationReplacesIt(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"login", "--org", "colette"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{
+		{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+		usecadre("northwind").Logins[0],
+	}
+	if got := h.load(t); !slices.Equal(got.Logins, want) {
+		t.Errorf("logins = %+v, want %+v", got.Logins, want)
+	}
+}
+
+func TestLoginWithURLToAnotherServerReplacesTheListAndSaysSo(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.test")))
+	h := pickHarness(t, s.fakeCadre, usecadre("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"login", "--url", "http://www.cadre.test"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := "This replaces your logins to https://www.usecadre.app.\n" +
+		"Opening https://www.cadre.test/cli/authorize?code=ABCD-EFGH in your browser.\n" +
+		"Check that the page shows this code: ABCD-EFGH\n" +
+		"Signed in to Colette (colette.cadre.test) as ada@colette.club.\n"
+	if h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	logins := []config.Login{{Organization: "colette", URL: "http://colette.cadre.test", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "http://www.cadre.test" || !slices.Equal(got.Logins, logins) {
+		t.Errorf("config = %+v", got)
+	}
+
+	s = loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.test")))
+	h = pickHarness(t, s.fakeCadre, &config.Config{Server: "https://www.usecadre.app"}, nil)
+	if code := cli.Run([]string{"login", "--url", "http://www.cadre.test"}, h.deps); code != 0 {
+		t.Fatalf("no logins: code = %d, stderr %q", code, h.errb)
+	}
+	if strings.Contains(h.out.String(), "This replaces") {
+		t.Errorf("no logins: stdout = %q, want no replace line", h.out)
+	}
+}
+
+func TestLoginWithAnOrganizationsURLKeepsTheOtherLogins(t *testing.T) {
+	for _, args := range [][]string{
+		{"login", "--url", "https://colette.usecadre.app"},
+		{"login", "--url=https://Colette.usecadre.app/"},
+		{"login", "--org", "colette", "--url", "https://colette.usecadre.app"},
+	} {
+		s := loginServer(t, 600, answering(approvedColette))
+		h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+
+		if code := cli.Run(args, h.deps); code != 0 {
+			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
+		}
+		if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != "https://www.usecadre.app/api/cli/logins" {
+			t.Errorf("%q: requests = %v, want a start on www", args, got)
+		}
+		if got := s.startBodies(); !slices.Equal(got, []string{`{"organization":"colette"}`}) {
+			t.Errorf("%q: starts = %q", args, got)
+		}
+		want := []config.Login{
+			usecadre("northwind").Logins[0],
+			{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+		}
+		if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+			t.Errorf("%q: config = %+v", args, got)
+		}
+		if h.out.String() != wwwCodeLines+signedInAsAda {
+			t.Errorf("%q: stdout = %q", args, h.out)
+		}
+	}
+}
+
+func TestLoginWithAnOrganizationsURLKeepsItsPort(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "http://colette.cadre.localhost:4000")))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login", "--url", "http://colette.cadre.localhost:4000"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != "http://www.cadre.localhost:4000/api/cli/logins" {
+		t.Errorf("requests = %v, want a start on www with the port", got)
+	}
+	want := []config.Login{{Organization: "colette", URL: "http://colette.cadre.localhost:4000", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "http://www.cadre.localhost:4000" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+}
+
+func TestLoginRefusesAnOrgTheURLContradicts(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind", "--url", "https://colette.usecadre.app"}, h.deps); code != 2 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "--org northwind and --url https://colette.usecadre.app name different organizations.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := s.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+	if _, err := os.Stat(h.cfgPath); !os.IsNotExist(err) {
+		t.Error("config written")
+	}
+}
+
+func TestLoginKeepsAnAddressThatNamesNoOrganization(t *testing.T) {
+	for _, address := range []string{"http://127.0.0.1:4000", "http://localhost:4000", "https://www.cadre.test", "https://a--b.cadre.test"} {
+		s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+
+		cli.Run([]string{"login", "--url", address}, h.deps)
+		if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != address+"/api/cli/logins" {
+			t.Errorf("%s: requests = %v", address, got)
+		}
+		if got := s.startBodies(); !slices.Equal(got, []string{""}) {
+			t.Errorf("%s: starts = %q, want one naming no organization", address, got)
+		}
+	}
+}
+
+func TestLoginWithoutURLUsesTheStoredServer(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "http://northwind.cadre.test")))
+	h := pickHarness(t, s.fakeCadre, withLogins("colette"), nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if got := requested(h.deps.HTTP); len(got) == 0 || got[0] != "http://www.cadre.test/api/cli/logins" {
+		t.Errorf("requests = %v, want a start on the stored server", got)
+	}
+	want := []config.Login{orgLogin("colette"), {Organization: "northwind", URL: "http://northwind.cadre.test", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "http://www.cadre.test" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+}
+
+// legacyHarness is a harness on s whose config file holds a single login to colette, keyed cadre_old, as older CLIs
+// saved it.
+func legacyHarness(t *testing.T, s *signIn) *harness {
+	t.Helper()
+	h := pickHarness(t, s.fakeCadre, nil, nil)
+	writeConfig(t, h, `{"url":"https://colette.usecadre.app","api_key":"cadre_old","email":"ada@colette.club"}`)
+	return h
+}
+
+func TestLoginKeepsALegacyLogin(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "https://northwind.usecadre.app")))
+	s.me = func(w http.ResponseWriter) {
+		writeJSON(w, 200, `{"email":"ada@colette.club","organization":{"slug":"colette","name":"Colette","url":"https://colette.usecadre.app"}}`)
+	}
+	h := legacyHarness(t, s)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{
+		{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_old", Email: "ada@colette.club"},
+		{Organization: "northwind", URL: "https://northwind.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+	}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+	if strings.Contains(h.out.String(), "This replaces") {
+		t.Errorf("stdout = %q, want no replace line", h.out)
+	}
+}
+
+func TestLoginAfterARefusedLegacyLogin(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("northwind", "Northwind", "https://northwind.usecadre.app")))
+	s.me = func(w http.ResponseWriter) { writeJSON(w, 401, `{"error":"unauthorized"}`) }
+	h := legacyHarness(t, s)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{{Organization: "northwind", URL: "https://northwind.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"}}
+	if got := h.load(t); got.Server != "https://www.usecadre.app" || !slices.Equal(got.Logins, want) {
+		t.Errorf("config = %+v", got)
+	}
+}
+
+func TestLoginStopsWhenALegacyLoginCantBeUpdated(t *testing.T) {
+	s := loginServer(t, 600, answering(approvedColette))
+	s.me = func(w http.ResponseWriter) { writeJSON(w, 500, `{}`) }
+	h := legacyHarness(t, s)
+	before := readConfig(t, h)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Could not reach https://colette.usecadre.app to update your login: "; !strings.HasPrefix(h.errb.String(), want) {
+		t.Errorf("stderr = %q, want %q…", h.errb, want)
+	}
+	if got := readConfig(t, h); string(got) != string(before) {
+		t.Errorf("config = %s, want it unchanged", got)
+	}
+	if got := s.startBodies(); len(got) != 0 {
+		t.Errorf("starts = %q, want none", got)
+	}
+}
+
+func TestLoginKeepsALoginAddedWhileItWaited(t *testing.T) {
+	var h *harness
+	s := loginServer(t, 600, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			if err := config.Save(h.cfgPath, *usecadre("northwind")); err != nil {
+				t.Error(err)
+			}
+			writeJSON(w, 202, `{"status":"pending"}`)
+			return
+		}
+		writeJSON(w, 200, approvedColette)
+	})
+	h = pickHarness(t, s.fakeCadre, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	want := []config.Login{
+		usecadre("northwind").Logins[0],
+		{Organization: "colette", URL: "https://colette.usecadre.app", APIKey: "cadre_new", Email: "ada@colette.club"},
+	}
+	if got := h.load(t); !slices.Equal(got.Logins, want) {
+		t.Errorf("logins = %+v, want %+v", got.Logins, want)
+	}
+}
+
+func TestLoginRefusesAnAddressOffTheBase(t *testing.T) {
+	s := loginServer(t, 600, answering(approved("colette", "Colette", "https://colette.evil.test")))
+	h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+	before := readConfig(t, h)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "https://www.usecadre.app answered an address outside usecadre.app: https://colette.evil.test. Nothing was saved.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := readConfig(t, h); string(got) != string(before) {
+		t.Errorf("config = %s, want it unchanged", got)
+	}
+	if strings.Contains(h.out.String(), "Signed in") {
+		t.Errorf("stdout = %q", h.out)
+	}
+}
+
+func TestLoginRefusesAnAnswerWithNoOrganization(t *testing.T) {
+	s := loginServer(t, 600, answering(`{"api_key":"cadre_new","email":"ada@colette.club","expires_at":"x"}`))
+	h := pickHarness(t, s.fakeCadre, usecadre("northwind"), nil)
+	before := readConfig(t, h)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "https://www.usecadre.app didn't say which organization this key is for. Nothing was saved.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := readConfig(t, h); string(got) != string(before) {
+		t.Errorf("config = %s, want it unchanged", got)
+	}
+}
+
+func TestLoginUnknownOrganization(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 404, `{"error":"organization_not_found"}`) })
+	h := pickHarness(t, f, nil, nil)
+
+	if code := cli.Run([]string{"login", "--org", "northwind"}, h.deps); code != 1 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "No organization northwind at https://www.usecadre.app.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if len(h.opened) != 0 || h.out.Len() != 0 {
+		t.Errorf("opened = %v, stdout = %q", h.opened, h.out)
+	}
+	if _, err := os.Stat(h.cfgPath); !os.IsNotExist(err) {
+		t.Error("config written")
+	}
+}
+
+func TestLoginPrintsNoControlCharacters(t *testing.T) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/cli/logins":
+			writeJSON(w, 201, `{"user_code":"AB\u001b[2JCD","device_code":"dev","verification_uri":"https://www.usecadre.app/cli/authorize?code=\u001b[2J","expires_in":600,"interval":2}`)
+		default:
+			writeJSON(w, 200, `{"api_key":"cadre_new","email":"ada‮@colette.club","expires_at":"x",`+
+				`"organization":{"slug":"colette","name":"Co\u001b]0;pwned\u0007lette","url":"https://colette.usecadre.app"}}`)
+		}
+	})
+	h := pickHarness(t, f, nil, nil)
+
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	printed := h.out.String() + h.errb.String()
+	if strings.ContainsAny(printed, "\x1b\a‮") {
+		t.Errorf("printed control characters: stdout %q, stderr %q", h.out, h.errb)
+	}
+	for _, line := range []string{
+		"Opening https://www.usecadre.app/cli/authorize?code=[2J in your browser.\n",
+		"Check that the page shows this code: AB[2JCD\n",
+		"Signed in to Co]0;pwnedlette (colette.usecadre.app) as ada@colette.club.\n",
+	} {
+		if !strings.Contains(h.out.String(), line) {
+			t.Errorf("stdout = %q, want it to contain %q", h.out, line)
+		}
+	}
+	if want := "Not opening an unexpected URL: https://www.usecadre.app/cli/authorize?code=[2J\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
 	tests := []struct {
 		name     string
 		uriFor   func(base string) string
 		wantOpen bool
 	}{
-		{"base host", func(b string) string { return b + "/cli/authorize?code=ABCD-EFGH" }, true},
+		{"base host", onCodePage, true},
 		{"file scheme", func(string) string { return "file:///etc/passwd" }, false},
-		{"custom scheme", func(b string) string { return "vscode://" + strings.TrimPrefix(b, "http://") }, false},
-		{"other host", func(string) string { return "http://evil.example/cli/authorize" }, false},
-		{"other port", func(string) string { return "http://127.0.0.1:1/cli/authorize" }, false},
-		{"userinfo", func(b string) string { return "http://user:pw@" + strings.TrimPrefix(b, "http://") + "/x" }, false},
+		{"custom scheme", func(b string) string { return "vscode://" + strings.TrimPrefix(b, "https://") }, false},
+		{"other host", func(string) string { return "https://evil.example/cli/authorize" }, false},
+		{"other port", func(b string) string { return b + ":1/cli/authorize" }, false},
+		{"userinfo", func(b string) string { return "https://user:pw@" + strings.TrimPrefix(b, "https://") + "/x" }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv, _ := loginServerWithURI(t, 600, tt.uriFor, approve)
-			h := newHarness(t, srv, nil, nil)
-			uri := tt.uriFor(srv.URL)
+			s := newSignIn(t, 600, tt.uriFor, answering(approvedColette))
+			h := pickHarness(t, s.fakeCadre, nil, nil)
+			uri := tt.uriFor("https://www.usecadre.app")
 
-			if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+			if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 				t.Fatalf("code = %d, stderr %q", code, h.errb)
 			}
 			if !strings.Contains(h.out.String(), "Opening "+uri+" in your browser.") {
@@ -251,12 +711,10 @@ func TestLoginOpensOnlyTheServersOwnURL(t *testing.T) {
 }
 
 func TestLoginRejectsAnswerWithoutKey(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"","email":"ada@colette.club","expires_at":"x"}`)
-	})
-	h := newHarness(t, srv, nil, nil)
+	s := loginServer(t, 600, answering(`{"api_key":"","email":"ada@colette.club","expires_at":"x"}`))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
 	if strings.Contains(h.out.String(), "Signed in") || len(h.load(t).Logins) != 0 {
@@ -265,46 +723,55 @@ func TestLoginRejectsAnswerWithoutKey(t *testing.T) {
 }
 
 func TestLoginExpired(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
-	h := newHarness(t, srv, nil, nil)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"login"}, msgExpired},
+		{[]string{"login", "--org", "colette"}, "The code expired. Run cadre login --org colette again.\n"},
+		{[]string{"login", "--url", "https://colette.usecadre.app"}, "The code expired. Run cadre login --org colette again.\n"},
+	} {
+		s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 410, `{"error":"expired"}`) })
+		h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
-		t.Fatalf("code = %d", code)
-	}
-	if !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
-		t.Errorf("stderr = %q", h.errb)
-	}
-	if len(h.load(t).Logins) != 0 {
-		t.Error("config was written")
+		if code := cli.Run(c.args, h.deps); code != 1 {
+			t.Fatalf("%q: code = %d", c.args, code)
+		}
+		if h.errb.String() != c.want {
+			t.Errorf("%q: stderr = %q, want %q", c.args, h.errb, c.want)
+		}
+		if len(h.load(t).Logins) != 0 {
+			t.Errorf("%q: config was written", c.args)
+		}
 	}
 }
 
 func TestLoginNotFoundMeansExpired(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 404, `{"error":"not_found"}`) })
-	h := newHarness(t, srv, nil, nil)
+	s := loginServer(t, 600, func(_ int, w http.ResponseWriter) { writeJSON(w, 404, `{"error":"not_found"}`) })
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 || !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 || h.errb.String() != msgExpired {
 		t.Errorf("code = %d, stderr %q", code, h.errb)
 	}
 }
 
 func TestLoginStopsAtExpiresIn(t *testing.T) {
-	srv, polls := loginServer(t, 4, func(_ int, w http.ResponseWriter) { writeJSON(w, 202, `{"status":"pending"}`) })
-	h := newHarness(t, srv, nil, nil)
+	s := loginServer(t, 4, func(_ int, w http.ResponseWriter) { writeJSON(w, 202, `{"status":"pending"}`) })
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if *polls != 2 {
-		t.Errorf("polls = %d, want 2", *polls)
+	if n := atomic.LoadInt32(&s.polls); n != 2 {
+		t.Errorf("polls = %d, want 2", n)
 	}
-	if !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
+	if h.errb.String() != msgExpired {
 		t.Errorf("stderr = %q", h.errb)
 	}
 }
 
 func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
-	srv, polls := loginServer(t, 600, func(n int, w http.ResponseWriter) {
+	s := loginServer(t, 600, func(n int, w http.ResponseWriter) {
 		switch n {
 		case 1:
 			w.Header().Set("Retry-After", "5")
@@ -312,16 +779,16 @@ func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
 		case 2:
 			writeJSON(w, 429, `{"error":"rate_limited"}`)
 		default:
-			writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"x"}`)
+			writeJSON(w, 200, approvedColette)
 		}
 	})
-	h := newHarness(t, srv, nil, nil)
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if *polls != 3 {
-		t.Errorf("polls = %d, want 3", *polls)
+	if n := atomic.LoadInt32(&s.polls); n != 3 {
+		t.Errorf("polls = %d, want 3", n)
 	}
 	if want := []time.Duration{2 * time.Second, 5 * time.Second, 2 * time.Second}; !slices.Equal(h.sleeps, want) {
 		t.Errorf("sleeps = %v, want %v", h.sleeps, want)
@@ -329,7 +796,7 @@ func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
 	for _, line := range []string{
 		"Too many requests from this address. Checking again in 5s.\n",
 		"Too many requests from this address. Checking again in 2s.\n",
-		"Signed in as ada@colette.club.\n",
+		signedInAsAda,
 	} {
 		if !strings.Contains(h.out.String(), line) {
 			t.Errorf("stdout = %q, want it to contain %q", h.out, line)
@@ -338,50 +805,47 @@ func TestLoginWaitsWhenRedeemIsRateLimited(t *testing.T) {
 }
 
 func TestLoginRateLimitedUntilTheCodeExpires(t *testing.T) {
-	srv, polls := loginServer(t, 10, func(_ int, w http.ResponseWriter) {
+	s := loginServer(t, 10, func(_ int, w http.ResponseWriter) {
 		w.Header().Set("Retry-After", "4")
 		writeJSON(w, 429, `{"error":"rate_limited"}`)
 	})
-	h := newHarness(t, srv, nil, nil)
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if *polls != 3 {
-		t.Errorf("polls = %d, want 3", *polls)
+	if n := atomic.LoadInt32(&s.polls); n != 3 {
+		t.Errorf("polls = %d, want 3", n)
 	}
 	if want := []time.Duration{2 * time.Second, 4 * time.Second, 4 * time.Second}; !slices.Equal(h.sleeps, want) {
 		t.Errorf("sleeps = %v, want %v", h.sleeps, want)
 	}
-	if !strings.Contains(h.errb.String(), expiredCopy(srv.URL)) {
+	if !strings.HasSuffix(h.errb.String(), msgExpired) {
 		t.Errorf("stderr = %q", h.errb)
 	}
 }
 
 func TestLoginStartRateLimited(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "30")
 		writeJSON(w, 429, `{"error":"rate_limited"}`)
-	}))
-	t.Cleanup(srv.Close)
-	h := newHarness(t, srv, nil, nil)
+	})
+	h := pickHarness(t, f, nil, nil)
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 1 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
 	}
-	if want := "Too many requests to " + srv.URL + " from this address. Try again in 30s.\n"; h.errb.String() != want {
+	if want := "Too many requests to https://www.usecadre.app from this address. Try again in 30s.\n"; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
 }
 
 func TestLoginWhenBrowserFails(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"k","email":"ada@colette.club","expires_at":"x"}`)
-	})
-	h := newHarness(t, srv, nil, nil)
+	s := loginServer(t, 600, answering(approvedColette))
+	h := pickHarness(t, s.fakeCadre, nil, nil)
 	h.deps.OpenBrowser = func(string) error { return io.ErrClosedPipe }
 
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+	if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
 	if !strings.Contains(h.out.String(), "/cli/authorize?code=ABCD-EFGH") {
@@ -407,11 +871,12 @@ func meServer(t *testing.T, status int, body string) *httptest.Server {
 func TestWhoami(t *testing.T) {
 	srv := meServer(t, 200, `{"email":"ada@colette.club"}`)
 	h := newHarness(t, srv, colette(), nil)
+	host := strings.TrimPrefix(srv.URL, "http://")
 
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if want := "Signed in to " + srv.URL + " as ada@colette.club.\n"; h.out.String() != want {
+	if want := "Signed in to colette (" + host + ") as ada@colette.club.\n"; h.out.String() != want {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 
@@ -419,9 +884,32 @@ func TestWhoami(t *testing.T) {
 	if code := cli.Run([]string{"whoami", "--json"}, h.deps); code != 0 {
 		t.Fatalf("code = %d", code)
 	}
-	var got map[string]string
-	if err := json.Unmarshal([]byte(h.out.String()), &got); err != nil || got["email"] != "ada@colette.club" || got["url"] != srv.URL {
-		t.Errorf("json = %q, %v", h.out, err)
+	if want := `{"email":"ada@colette.club","url":"` + srv.URL + `","organization":{"slug":"colette","name":"colette"}}` + "\n"; h.out.String() != want {
+		t.Errorf("json = %q, want %q", h.out, want)
+	}
+}
+
+func TestWhoamiNamesTheOrganization(t *testing.T) {
+	answer := func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, `{"email":"ada@colette.club","organization":{"slug":"colette","name":"Colette","url":"http://colette.cadre.test"}}`)
+	}
+	f := newFakeCadre(t, answer)
+	h := pickHarness(t, f, withLogins("colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Signed in to Colette (colette.cadre.test) as ada@colette.club.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+
+	f = newFakeCadre(t, answer)
+	h = pickHarness(t, f, withLogins("colette"), nil)
+	if code := cli.Run([]string{"whoami", "--json"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := `{"email":"ada@colette.club","url":"http://colette.cadre.test","organization":{"slug":"colette","name":"Colette"}}` + "\n"; h.out.String() != want {
+		t.Errorf("json = %q, want %q", h.out, want)
 	}
 }
 
@@ -616,7 +1104,7 @@ func TestCommandsUseOnlyTheStoredURL(t *testing.T) {
 		return ""
 	}
 
-	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 || h.out.String() != "Signed in to "+srv.URL+" as ada@colette.club.\n" {
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 || h.out.String() != "Signed in to colette ("+strings.TrimPrefix(srv.URL, "http://")+") as ada@colette.club.\n" {
 		t.Errorf("code = %d, stdout %q, stderr %q", code, h.out, h.errb)
 	}
 	if n := atomic.LoadInt32(&otherHits); n != 0 {
@@ -651,7 +1139,7 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	for _, args := range [][]string{{"login"}, {"login", "--url"}, {"login", srv.URL}, {"login", "--url", srv.URL, "extra"}} {
+	for _, args := range [][]string{{"login", "--url"}, {"login", srv.URL}, {"login", "--url", srv.URL, "extra"}} {
 		h := newHarness(t, srv, nil, nil)
 		if code := cli.Run(args, h.deps); code != 2 || h.errb.String() != usageLogin {
 			t.Errorf("%q: code = %d, stderr %q", args, code, h.errb)
@@ -673,36 +1161,15 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 }
 
 func TestLoginStoresTheGivenURLWithoutItsTrailingSlash(t *testing.T) {
-	approve := func(_ int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"x"}`)
-	}
-	for _, form := range []func(string) []string{
-		func(u string) []string { return []string{"login", "--url", u + "/"} },
-		func(u string) []string { return []string{"login", "--url=" + u} },
-	} {
-		srv, _ := loginServer(t, 600, approve)
-		h := newHarness(t, srv, nil, nil)
-		if code := cli.Run(form(srv.URL), h.deps); code != 0 {
-			t.Fatalf("code = %d, stderr %q", code, h.errb)
+	for _, args := range [][]string{{"login", "--url", "https://www.cadre.test/"}, {"login", "--url=https://www.cadre.test"}} {
+		s := loginServer(t, 600, answering(approved("colette", "Colette", "https://colette.cadre.test")))
+		h := pickHarness(t, s.fakeCadre, nil, nil)
+		if code := cli.Run(args, h.deps); code != 0 {
+			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
-		if got := h.load(t); got.Server != srv.URL || len(got.Logins) != 1 || got.Logins[0].URL != srv.URL {
-			t.Errorf("config = %+v, want %q", got, srv.URL)
+		if got := h.load(t); got.Server != "https://www.cadre.test" || len(got.Logins) != 1 || got.Logins[0].URL != "https://colette.cadre.test" {
+			t.Errorf("%q: config = %+v", args, got)
 		}
-	}
-}
-
-func TestLoginOnAnotherServerReplacesTheStoredURL(t *testing.T) {
-	srv, _ := loginServer(t, 600, func(n int, w http.ResponseWriter) {
-		writeJSON(w, 200, `{"api_key":"cadre_new","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z"}`)
-	})
-	h := newHarness(t, srv, &config.Config{Server: "https://www.issuer.example", Logins: []config.Login{{Organization: "colette", URL: "https://colette.issuer.example", APIKey: "cadre_old"}}}, nil)
-
-	if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
-		t.Fatalf("code = %d, stderr %q", code, h.errb)
-	}
-	want := []config.Login{{URL: srv.URL, APIKey: "cadre_new", Email: "ada@colette.club"}}
-	if got := h.load(t); got.Server != srv.URL || !slices.Equal(got.Logins, want) {
-		t.Errorf("config = %+v", got)
 	}
 }
 
@@ -4376,27 +4843,15 @@ func TestLoginNamesTheKeyAfterThisComputer(t *testing.T) {
 		"no hostname":   {nil, ""},
 		"a failed read": {func() (string, error) { return "half-read", errors.New("no name") }, ""},
 	} {
-		var got string
-		var srv *httptest.Server
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/cli/logins":
-				b, _ := io.ReadAll(r.Body)
-				got = string(b)
-				writeJSON(w, 201, `{"user_code":"ABCD-EFGH","device_code":"dev","verification_uri":"`+srv.URL+`/cli/authorize?code=ABCD-EFGH","expires_in":600,"interval":2}`)
-			case "/api/cli/logins/redeem":
-				writeJSON(w, 200, `{"api_key":"cadre_abc","email":"ada@colette.club","expires_at":"2027-01-01T00:00:00Z"}`)
-			}
-		}))
-		h := newHarness(t, srv, nil, nil)
+		s := loginServer(t, 600, answering(approvedColette))
+		h := pickHarness(t, s.fakeCadre, nil, nil)
 		h.deps.Hostname = c.hostname
 
-		if code := cli.Run([]string{"login", "--url", srv.URL}, h.deps); code != 0 {
+		if code := cli.Run([]string{"login"}, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", label, code, h.errb)
 		}
-		if got != c.want {
-			t.Errorf("%s: body = %q, want %q", label, got, c.want)
+		if got := s.startBodies(); !slices.Equal(got, []string{c.want}) {
+			t.Errorf("%s: starts = %q, want %q", label, got, c.want)
 		}
-		srv.Close()
 	}
 }

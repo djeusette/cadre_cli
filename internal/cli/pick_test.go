@@ -95,7 +95,7 @@ func TestOneLoginIsUsedWithNoRequest(t *testing.T) {
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if want := "Signed in to http://colette.cadre.test as ada@colette.cadre.test.\n"; h.out.String() != want || h.errb.Len() != 0 {
+	if want := "Signed in to colette (colette.cadre.test) as ada@colette.cadre.test.\n"; h.out.String() != want || h.errb.Len() != 0 {
 		t.Errorf("stdout = %q, stderr = %q", h.out, h.errb)
 	}
 	if got := requested(h.deps.HTTP); !slices.Equal(got, []string{"http://colette.cadre.test/api/me"}) {
@@ -116,7 +116,7 @@ func TestOrgFlagPicksThatLogin(t *testing.T) {
 		if code := cli.Run(args, h.deps); code != 0 {
 			t.Fatalf("%q: code = %d, stderr %q", args, code, h.errb)
 		}
-		if want := "Signed in to http://northwind.cadre.test as ada@northwind.cadre.test.\n"; h.out.String() != want {
+		if want := "Signed in to northwind (northwind.cadre.test) as ada@northwind.cadre.test.\n"; h.out.String() != want {
 			t.Errorf("%q: stdout = %q, want %q", args, h.out, want)
 		}
 		if h.errb.Len() != 0 {
@@ -159,7 +159,7 @@ func TestCadreOrgPicksThatLoginAndSaysSo(t *testing.T) {
 	if want := "Using colette (CADRE_ORG).\n"; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
-	if want := "Signed in to http://colette.cadre.test as ada@colette.cadre.test.\n"; h.out.String() != want {
+	if want := "Signed in to colette (colette.cadre.test) as ada@colette.cadre.test.\n"; h.out.String() != want {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 
@@ -304,7 +304,7 @@ func TestLegacyLoginBecomesTheFirstLogin(t *testing.T) {
 	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
-	if want := "Signed in to http://colette.cadre.test as ada@colette.club.\n"; h.out.String() != want {
+	if want := "Signed in to Colette (colette.cadre.test) as ada@colette.club.\n"; h.out.String() != want {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 
@@ -591,7 +591,7 @@ func TestTheOneOrganizationFollowingTheRepoIsPicked(t *testing.T) {
 	if want := "Using colette: it follows colette-club/colette-api.\n"; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
-	if want := "Signed in to http://colette.cadre.test as ada@colette.cadre.test.\n"; h.out.String() != want {
+	if want := "Signed in to colette (colette.cadre.test) as ada@colette.cadre.test.\n"; h.out.String() != want {
 		t.Errorf("stdout = %q, want %q", h.out, want)
 	}
 	for _, host := range []string{"colette.cadre.test", "northwind.cadre.test"} {
