@@ -3219,6 +3219,9 @@ func TestRepoSetVercelNewAppWithoutName(t *testing.T) {
 	if want := "name: is required\n"; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
+	if len(got.body) != 1 || got.body["settings"] == nil {
+		t.Errorf("request body = %+v", got.body)
+	}
 }
 
 func TestRepoSetVercelUsage(t *testing.T) {
