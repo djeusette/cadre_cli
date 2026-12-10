@@ -1155,7 +1155,7 @@ func TestLoginRequiresAnHTTPURL(t *testing.T) {
 	}
 	for _, url := range []string{"", "colette-cadre.fly.dev", "ftp://cadre.example", "https://", "https://user:pw@cadre.example", "https://cadre.example/?a=1", "https://cadre.example/#x"} {
 		h := newHarness(t, srv, nil, nil)
-		want := "--url must be an http:// or https:// URL with a host, such as https://cadre.example.com.\n"
+		want := "--url must be an http:// or https:// URL with a host, such as https://www.usecadre.app.\n"
 		if code := cli.Run([]string{"login", "--url=" + url}, h.deps); code != 2 || h.errb.String() != want {
 			t.Errorf("%q: code = %d, stderr %q", url, code, h.errb)
 		}

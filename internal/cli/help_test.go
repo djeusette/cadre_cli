@@ -15,7 +15,7 @@ import (
 
 // What a wrong call of each command prints on stderr: that command's usage, and no other.
 const (
-	usageLogin            = "Usage: cadre login --url <url>\nRun cadre help login for details.\n"
+	usageLogin            = "Usage: cadre login [--org <slug>]\nRun cadre help login for details.\n"
 	usageWhoami           = "Usage: cadre whoami\nRun cadre help whoami for details.\n"
 	usageStatus           = "Usage: cadre status [<project>]\nRun cadre help status for details.\n"
 	usageProjectCreate    = "Usage: cadre project create <file>\nRun cadre help project create for details.\n"
@@ -616,5 +616,88 @@ func TestLoginNamesTheKeyIsDocumented(t *testing.T) {
 		if !strings.Contains(strings.Join(strings.Fields(text), " "), want) {
 			t.Errorf("%s doesn't say %q", name, want)
 		}
+	}
+}
+
+func squashed(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// The top help lists orgs and logout, and the global --org beside --json.
+func TestTopHelpListsOrgsLogoutAndTheOrgFlag(t *testing.T) {
+	srv, _ := helpServer(t)
+	h := newHarness(t, srv, nil, nil)
+	if code := cli.Run([]string{"help"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	out := h.out.String()
+	for _, want := range []string{"orgs ", "logout ", "--org <slug>", "--json"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("help doesn't list %q:\n%s", want, out)
+		}
+	}
+}
+
+// login's help names --org and the default server, and never shows --url.
+func TestLoginHelpNamesOrgAndNeverURL(t *testing.T) {
+	srv, _ := helpServer(t)
+	h := newHarness(t, srv, nil, nil)
+	if code := cli.Run([]string{"help", "login"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	out := squashed(h.out.String())
+	for _, want := range []string{"cadre login [--org <slug>]", "https://www.usecadre.app", "this folder's config", "the browser asks"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("login help doesn't say %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "--url") {
+		t.Errorf("login help shows --url:\n%s", out)
+	}
+}
+
+// orgs' help says what each column is and what (this folder) means; logout's says what it removes and that the key stays.
+func TestOrgsAndLogoutHelpSayWhatTheyDo(t *testing.T) {
+	srv, _ := helpServer(t)
+	for command, wants := range map[string][]string{
+		"orgs":   {"organization", "server", "email", "(this folder)"},
+		"logout": {"Removes", "the key stays on the organization's Keys page until it is revoked or expires"},
+	} {
+		h := newHarness(t, srv, nil, nil)
+		if code := cli.Run([]string{"help", command}, h.deps); code != 0 {
+			t.Fatalf("%s: code = %d, stderr %q", command, code, h.errb)
+		}
+		for _, want := range wants {
+			if !strings.Contains(squashed(h.out.String()), want) {
+				t.Errorf("%s help doesn't say %q:\n%s", command, want, h.out)
+			}
+		}
+	}
+}
+
+// The README's Configuration section says the same as the help about logins per organization, and --url stays under
+// Development.
+func TestReadmeDocumentsLoginsPerOrganization(t *testing.T) {
+	raw, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme := string(raw)
+	dev := strings.Index(readme, "## Development")
+	if dev < 0 {
+		t.Fatal("README has no Development section")
+	}
+	for _, want := range []string{
+		"one login per organization", "usecadre.app", "CADRE_ORG", "CADRE_CONFIG_DIR", "GH_CONFIG_DIR",
+		"--org <slug>", "origin", "CADRE_URL", "cadre login [--org <slug>]", "cadre orgs", "cadre logout",
+		"CADRE_CONFIG_DIR=~/.config/cadre-dev cadre login --url http://www.cadre.localhost:4000",
+	} {
+		if !strings.Contains(squashed(readme), want) {
+			t.Errorf("README doesn't say %q", want)
+		}
+	}
+	if i := strings.Index(readme, "--url"); i < dev {
+		t.Errorf("README shows --url before its Development section (offset %d)", i)
+	}
+	if strings.Contains(readme, "colette-cadre.fly.dev") {
+		t.Errorf("README still names colette-cadre.fly.dev")
 	}
 }

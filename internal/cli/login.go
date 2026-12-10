@@ -15,7 +15,7 @@ import (
 const (
 	defaultPollInterval = 2 * time.Second
 	defaultServer       = "https://www.usecadre.app"
-	msgBadURL           = "--url must be an http:// or https:// URL with a host, such as https://cadre.example.com."
+	msgBadURL           = "--url must be an http:// or https:// URL with a host, such as https://www.usecadre.app."
 )
 
 // runLogin dispatches `login`, `login --url <url>` or `login --url=<url>`. It signs in to the organization org names,

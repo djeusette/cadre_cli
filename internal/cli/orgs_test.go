@@ -368,7 +368,7 @@ func TestLogoutTakesNoArgument(t *testing.T) {
 	if code := cli.Run([]string{"logout", "colette"}, h.deps); code != 2 {
 		t.Errorf("code = %d, want 2", code)
 	}
-	if want := "Usage: cadre logout\nRun cadre help logout for details.\n"; h.errb.String() != want {
+	if want := "Usage: cadre logout [--org <slug>]\nRun cadre help logout for details.\n"; h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
 	}
 	if got := h.load(t); len(got.Logins) != 1 {

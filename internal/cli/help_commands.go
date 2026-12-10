@@ -4,6 +4,7 @@ var jsonFlag = helpRow{"--json", "Print the server's answer as JSON"}
 
 var globalFlags = []helpRow{
 	{"--json", "Print the answer as JSON, for scripts and Claude Code"},
+	{"--org <slug>", "Use this organization's login, over CADRE_ORG and the folder"},
 	{"-h, --help", "Show help for any command"},
 }
 
@@ -29,17 +30,19 @@ var helpSections = []helpSection{
 		commands: []commandHelp{
 			{
 				name:    "login",
-				summary: "Sign in to a Cadre server from your browser",
-				forms:   []string{"--url <url>"},
-				about: `Opens the server's approval page. Once you approve, cadre stores the URL and a
-personal API key in ~/.config/cadre/config.json. Every other command talks to
-that URL, and only that one. The key is named after this computer, as Cadre's
+				summary: "Sign in to an organization from your browser",
+				forms:   []string{"[--org <slug>]"},
+				about: `Opens the approval page on https://www.usecadre.app, or on the server this
+folder's config stores. Once you approve, cadre adds that organization's login
+and a personal API key to ~/.config/cadre/config.json. --org names the
+organization to sign in to; without it, the browser asks. Run it again to sign
+in to another organization. The key is named after this computer, as Cadre's
 Keys page lists it.`,
 				flags: []helpRow{
-					{"--url <url>", "The Cadre server to sign in to. Required"},
+					{"--org <slug>", "The organization to sign in to; without it, the browser asks"},
 					{"--json", "Print the email and URL as JSON"},
 				},
-				examples: []string{"cadre login --url https://cadre.example.com"},
+				examples: []string{"cadre login", "cadre login --org colette"},
 			},
 			{
 				name:    "whoami",
@@ -49,11 +52,19 @@ Keys page lists it.`,
 			{
 				name:    "orgs",
 				summary: "List the organizations you're signed in to",
-				flags:   []helpRow{{"--json", "Print the logins as JSON"}},
+				about: `Prints one line per login, in organization order: the organization, its server
+and the email you signed in as. (this folder) marks the login a command run
+here would use. It needs no sign-in.`,
+				flags: []helpRow{{"--json", "Print the logins as JSON"}},
 			},
 			{
 				name:    "logout",
 				summary: "Remove one login from this computer",
+				forms:   []string{"[--org <slug>]"},
+				about: `Removes one organization's login from ~/.config/cadre/config.json: the one
+--org or CADRE_ORG names, else the one a command run here would use. It does not
+call Cadre, so the key stays on the organization's Keys page until it is revoked
+or expires.`,
 			},
 			{
 				name:    "status",
