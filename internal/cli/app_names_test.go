@@ -51,3 +51,20 @@ func TestResolveApp(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveAppFindsAVercelAppByEachOfItsNames(t *testing.T) {
+	target := vercelNamed("rooms", "the-project", "the-project-name", "the-project-id")
+	for _, given := range []string{"the-project", "the-project-name", "the-project-id"} {
+		if got, found := resolveApp([]api.Target{target}, given); !found || appName(got) != "rooms" {
+			t.Errorf("resolveApp(%q) = %q, %v; want rooms", given, appName(got), found)
+		}
+	}
+}
+
+func TestPlatformNamesSkipsSettingsThatAreBlankOrMissing(t *testing.T) {
+	for _, target := range []api.Target{vercelNamed("a", "", "", ""), flyNamed("b", ""), {Platform: "vercel"}} {
+		if names := platformNames(target); len(names) != 0 {
+			t.Errorf("platformNames(%+v) = %q, want none", target, names)
+		}
+	}
+}
