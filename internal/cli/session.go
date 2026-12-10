@@ -18,7 +18,6 @@ type session struct {
 	env     Env
 	asJSON  bool
 	cfgPath string
-	cfg     config.Config
 	login   config.Login
 	baseURL string
 	client  *api.Client
@@ -38,24 +37,23 @@ func runCommand(env Env, asJSON bool, org, name string, args []string, wantArgs 
 	}
 
 	ctx := context.Background()
-	login, from, err := resolve(ctx, env, &cfg, cfgPath, org)
+	p, err := resolve(ctx, env, &cfg, cfgPath, org)
 	if err != nil {
 		return failPick(env, err)
 	}
 	if len(cfg.Logins) > 1 {
-		announce(ctx, env, login, from)
+		announce(env, p)
 	}
-	return cmd(ctx, newSession(env, asJSON, cfgPath, cfg, login), args)
+	return cmd(ctx, newSession(env, asJSON, cfgPath, p.login), args)
 }
 
 // announce says on stderr which login a command uses when --org didn't name it and it isn't the only one.
-func announce(ctx context.Context, env Env, login config.Login, from source) {
-	switch from {
+func announce(env Env, p picked) {
+	switch p.from {
 	case fromEnv:
-		fmt.Fprintf(env.Stderr, "Using %s (CADRE_ORG).\n", login.Organization)
+		fmt.Fprintf(env.Stderr, "Using %s (CADRE_ORG).\n", p.login.Organization)
 	case fromRepo:
-		repo, _ := checkoutRepository(ctx)
-		fmt.Fprintf(env.Stderr, "Using %s: it follows %s.\n", login.Organization, repo)
+		fmt.Fprintf(env.Stderr, "Using %s: it follows %s.\n", p.login.Organization, p.repo)
 	}
 }
 
@@ -69,12 +67,11 @@ func loadConfig(env Env) (string, config.Config, error) {
 }
 
 // newSession talks to login's address with login's key, and to no other address.
-func newSession(env Env, asJSON bool, cfgPath string, cfg config.Config, login config.Login) *session {
+func newSession(env Env, asJSON bool, cfgPath string, login config.Login) *session {
 	return &session{
 		env:     env,
 		asJSON:  asJSON,
 		cfgPath: cfgPath,
-		cfg:     cfg,
 		login:   login,
 		baseURL: strings.TrimRight(login.URL, "/"),
 		client:  loginClient(env, login),

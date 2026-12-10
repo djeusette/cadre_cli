@@ -39,8 +39,8 @@ func runOrgs(env Env, asJSON bool, org string, args []string) int {
 	}
 
 	picked := ""
-	if login, _, err := resolve(ctx, env, &cfg, cfgPath, org); err == nil {
-		picked = login.Organization
+	if p, err := resolve(ctx, env, &cfg, cfgPath, org); err == nil {
+		picked = p.login.Organization
 	}
 	logins := slices.SortedFunc(slices.Values(cfg.Logins), func(a, b config.Login) int {
 		return strings.Compare(a.Organization, b.Organization)

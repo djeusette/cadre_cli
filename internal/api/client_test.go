@@ -1529,7 +1529,7 @@ func TestRepositoriesByFullName(t *testing.T) {
 
 	got, err := c.RepositoriesByFullName(context.Background(), "colette-club/colette-api")
 
-	want := []api.RepositoryRef{{Name: "colette-api", FullName: "colette-club/colette-api", CodeHost: "github"}}
+	want := []api.RepositoryRef{{FullName: "colette-club/colette-api"}}
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("got %+v, %v", got, err)
 	}

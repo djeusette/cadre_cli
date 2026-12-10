@@ -656,9 +656,7 @@ func (c *Client) ShowRepository(ctx context.Context, repo string) (Repository, e
 
 // RepositoryRef is a repository an organization follows, as GET /api/repositories lists it.
 type RepositoryRef struct {
-	Name     string `json:"name"`
 	FullName string `json:"full_name"`
-	CodeHost string `json:"code_host"`
 }
 
 // RepositoriesByFullName lists the organization's repositories whose "owner/name" is fullName: one when it follows

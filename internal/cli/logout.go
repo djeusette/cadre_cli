@@ -37,7 +37,7 @@ func runLogout(env Env, org string, args []string) int {
 		return 0
 	}
 
-	login, from, err := resolve(ctx, env, &cfg, cfgPath, org)
+	p, err := resolve(ctx, env, &cfg, cfgPath, org)
 	var pick *pickError
 	if errors.As(err, &pick) && pick.unclear {
 		fmt.Fprintf(env.Stderr, "You have logins for %s. Add --org <slug> to say which to remove.\n", strings.Join(cfg.Slugs(), ", "))
@@ -47,9 +47,9 @@ func runLogout(env Env, org string, args []string) int {
 		return failPick(env, err)
 	}
 	if len(cfg.Logins) > 1 {
-		announce(ctx, env, login, from)
+		announce(env, p)
 	}
-	return removeLogin(env, cfgPath, cfg, login)
+	return removeLogin(env, cfgPath, cfg, p.login)
 }
 
 func removeLogin(env Env, cfgPath string, cfg config.Config, login config.Login) int {

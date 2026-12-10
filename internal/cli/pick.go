@@ -10,15 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/djeusette/cadre_cli/internal/api"
 	"github.com/djeusette/cadre_cli/internal/config"
 	"github.com/djeusette/cadre_cli/internal/git"
 )
-
-// followersTimeout is how long step 4 waits for the servers' answers.
-const followersTimeout = 15 * time.Second
 
 const msgNotSignedIn = "Not signed in. Run cadre login."
 
@@ -36,6 +32,13 @@ const (
 	fromRepo                   // the only organization that follows the checkout's repo
 )
 
+// picked is the login resolve picked, the step that picked it and, when step 4 did, the repo its organization follows.
+type picked struct {
+	login config.Login
+	from  source
+	repo  string
+}
+
 // pickError is why no login was picked: the line the CLI prints, and whether the call itself was wrong (exit 2).
 type pickError struct {
 	line    string
@@ -46,26 +49,26 @@ type pickError struct {
 func (e *pickError) Error() string { return e.line }
 
 // resolve picks the login a command uses, first match wins: a stored single login is migrated first (step 0), then
-// --org (1), CADRE_ORG (2), the only login (3), the only organization that follows the checkout's repo (4). With none of them it
-// says why (5). An organization named by --org or
-// CADRE_ORG with no login never falls back to another one.
-func resolve(ctx context.Context, env Env, cfg *config.Config, cfgPath, org string) (config.Login, source, error) {
+// --org (1), CADRE_ORG (2), the only login (3), the only organization that follows the checkout's repo (4). With
+// none of them it says why (5). An organization named by --org or CADRE_ORG with no login never falls back to
+// another one.
+func resolve(ctx context.Context, env Env, cfg *config.Config, cfgPath, org string) (picked, error) {
 	named, from, err := namedOrganization(env, org)
 	if err != nil {
-		return config.Login{}, 0, err
+		return picked{}, err
 	}
 	if err := migrate(ctx, env, cfg, cfgPath); err != nil {
-		return config.Login{}, 0, err
+		return picked{}, err
 	}
 	if named != "" {
 		login, ok := cfg.Find(named)
 		if !ok {
-			return config.Login{}, 0, &pickError{line: fmt.Sprintf("No login for %s on this computer. Run cadre login --org %s.", named, named)}
+			return picked{}, &pickError{line: fmt.Sprintf("No login for %s on this computer. Run cadre login --org %s.", named, named)}
 		}
-		return login, from, nil
+		return picked{login: login, from: from}, nil
 	}
 	if len(cfg.Logins) == 1 {
-		return cfg.Logins[0], fromOnly, nil
+		return picked{login: cfg.Logins[0], from: fromOnly}, nil
 	}
 	return followingTheRepo(ctx, env, cfg)
 }
@@ -73,21 +76,21 @@ func resolve(ctx context.Context, env Env, cfg *config.Config, cfgPath, org stri
 // followingTheRepo is step 4: with several logins, the one whose organization follows the repo named by the
 // checkout's origin. Outside a checkout, with an origin it can't read, or with no organization following, it falls
 // to step 5. Several following, or a server that can't answer, stop the command.
-func followingTheRepo(ctx context.Context, env Env, cfg *config.Config) (config.Login, source, error) {
+func followingTheRepo(ctx context.Context, env Env, cfg *config.Config) (picked, error) {
 	repo, ok := checkoutRepository(ctx)
 	if !ok {
-		return config.Login{}, 0, noPick(*cfg)
+		return picked{}, noPick(*cfg)
 	}
 	following, err := followers(ctx, env, cfg.Logins, repo)
 	switch {
 	case err != nil:
-		return config.Login{}, 0, err
+		return picked{}, err
 	case len(following) == 1:
-		return following[0], fromRepo, nil
+		return picked{login: following[0], from: fromRepo, repo: repo}, nil
 	case len(following) > 1:
-		return config.Login{}, 0, bothFollow(following, repo)
+		return picked{}, bothFollow(following, repo)
 	}
-	return config.Login{}, 0, noPick(*cfg)
+	return picked{}, noPick(*cfg)
 }
 
 // checkoutRepository is the "owner/name" of the working directory's checkout's origin. Anything that keeps git from
@@ -105,9 +108,6 @@ func checkoutRepository(ctx context.Context) (string, bool) {
 // in slug order. A key refused returns its login's key line, the first in slug order; a server that can't answer
 // returns the first such line in slug order. Neither ever counts as not following.
 func followers(ctx context.Context, env Env, logins []config.Login, repo string) ([]config.Login, error) {
-	ctx, cancel := context.WithTimeout(ctx, followersTimeout)
-	defer cancel()
-
 	ordered := slices.SortedFunc(slices.Values(logins), func(a, b config.Login) int { return strings.Compare(a.Organization, b.Organization) })
 	follows := make([]bool, len(ordered))
 	errs := make([]error, len(ordered))

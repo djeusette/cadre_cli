@@ -36,7 +36,7 @@ func runLogin(env Env, asJSON bool, org string, args []string) int {
 	}
 
 	server := loginServerURL(cfg, given)
-	s := newSession(env, asJSON, cfgPath, cfg, config.Login{URL: server})
+	s := newSession(env, asJSON, cfgPath, config.Login{URL: server})
 	if cfg.Replaces(server) {
 		fmt.Fprintf(s.progress(), "This replaces your logins to %s.\n", cfg.Server)
 	}

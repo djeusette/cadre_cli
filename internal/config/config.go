@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 )
 
 // Login is one organization's stored sign-in.
@@ -105,7 +104,7 @@ func (c Config) Slugs() []string {
 	for _, l := range c.Logins {
 		slugs = append(slugs, l.Organization)
 	}
-	sort.Strings(slugs)
+	slices.Sort(slugs)
 	return slugs
 }
 
