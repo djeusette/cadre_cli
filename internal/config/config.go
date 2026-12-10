@@ -28,16 +28,9 @@ type Config struct {
 	// Legacy is a stored single login, read from the old url, api_key and
 	// email keys when the file has no logins. Save never writes it.
 	Legacy *Login `json:"-"`
-
-	// URL, APIKey and Email hold the old single login until the commands move
-	// to Logins.
-	URL    string `json:"-"`
-	APIKey string `json:"-"`
-	Email  string `json:"-"`
 }
 
-// file is the config file's JSON shape. Its old keys are written only while
-// the old fields are set.
+// file is the config file's JSON shape. Load reads the old keys; Save never writes them.
 type file struct {
 	Server string  `json:"server,omitempty"`
 	Logins []Login `json:"logins,omitempty"`
@@ -115,8 +108,8 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return Config{}, fmt.Errorf("parse %s: %w", path, err)
 	}
-	c := Config{Server: f.Server, Logins: f.Logins, URL: f.URL, APIKey: f.APIKey, Email: f.Email}
-	if len(f.Logins) == 0 && (f.URL != "" || f.APIKey != "") {
+	c := Config{Server: f.Server, Logins: f.Logins}
+	if len(f.Logins) == 0 && f.URL != "" && f.APIKey != "" {
 		c.Legacy = &Login{URL: f.URL, APIKey: f.APIKey, Email: f.Email}
 	}
 	return c, nil
@@ -129,7 +122,7 @@ func Save(path string, c Config) error {
 		return err
 	}
 
-	data, err := json.MarshalIndent(file{Server: c.Server, Logins: c.Logins, URL: c.URL, APIKey: c.APIKey, Email: c.Email}, "", "  ")
+	data, err := json.MarshalIndent(file{Server: c.Server, Logins: c.Logins}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -154,8 +147,7 @@ func Save(path string, c Config) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// BaseURL is the server `cadre login --url` stored, without a trailing slash,
-// or "" before any login. Nothing else sets or overrides it.
+// BaseURL is the stored server, without a trailing slash, or "" before any login.
 func BaseURL(c Config) string {
-	return strings.TrimRight(c.URL, "/")
+	return strings.TrimRight(c.Server, "/")
 }

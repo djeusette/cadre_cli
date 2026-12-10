@@ -15,14 +15,14 @@ import (
 // [--status-url <url>|--no-status-url]|--vercel-project <id> --name <app> --vercel-dir <folder>
 // [--status-url <url>|--no-status-url]|--platform <name>|[--app-store-app <id>] [--play-package <name>] [--name <app>])`,
 // `repo unset <repo> (--name <app>|--platform <name> [--name <app>])` and `repo show <repo>`.
-func runRepo(env Env, asJSON bool, args []string) int {
+func runRepo(env Env, asJSON bool, org string, args []string) int {
 	if len(args) == 0 {
 		return showHelp(env, []string{"repo"})
 	}
 	rest := args[1:]
 	switch args[0] {
 	case "set":
-		return runRepoSet(env, asJSON, rest)
+		return runRepoSet(env, asJSON, org, rest)
 	case "unset":
 		platform, rest, ok := takeFlag(rest, "--platform")
 		if !ok {
@@ -32,14 +32,14 @@ func runRepo(env Env, asJSON bool, args []string) int {
 		if !ok || (platform == "" && name == "") {
 			return usageError(env, "repo unset")
 		}
-		return runCommand(env, asJSON, "repo unset", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "repo unset", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			if platform == "" {
 				return unsetApp(ctx, s, a[0], name)
 			}
 			return unsetTarget(ctx, s, a[0], platform, name)
 		})
 	case "show":
-		return runCommand(env, asJSON, "repo show", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "repo show", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return showRepository(ctx, s, a[0])
 		})
 	default:
@@ -99,7 +99,7 @@ func (f repoSetFlags) mobileForm() string {
 	return ""
 }
 
-func runRepoSet(env Env, asJSON bool, args []string) int {
+func runRepoSet(env Env, asJSON bool, org string, args []string) int {
 	f, rest, ok := takeRepoSetFlags(args)
 	if !ok {
 		return usageError(env, "repo set")
@@ -122,7 +122,7 @@ func runRepoSet(env Env, asJSON bool, args []string) int {
 			settings["play_package"] = f.playPackage
 		}
 	}
-	return runCommand(env, asJSON, "repo set", rest, 1, func(ctx context.Context, s *session, a []string) int {
+	return runCommand(env, asJSON, org, "repo set", rest, 1, func(ctx context.Context, s *session, a []string) int {
 		switch {
 		case f.platform != "" && strings.EqualFold(platform, "fly"):
 			fmt.Fprintf(s.env.Stderr, "Fly has its own flag: cadre repo set %s --fly-app <app>.\n", a[0])
@@ -139,10 +139,6 @@ func runRepoSet(env Env, asJSON bool, args []string) int {
 }
 
 func setTarget(ctx context.Context, s *session, repo, platform, name string, settings map[string]string, statusURL api.StatusURL) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	target, err := s.client.SetTarget(ctx, repo, platform, name, settings, statusURL)
 	if err != nil {
 		return s.targetFailure(err, repo, platform, name)
@@ -294,10 +290,6 @@ func accountKind(platform string) string {
 }
 
 func unsetTarget(ctx context.Context, s *session, repo, platform, name string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	removed, err := s.client.UnsetTarget(ctx, repo, platform, name)
 	if err != nil {
 		return s.targetFailure(err, repo, platform, name)
@@ -307,10 +299,6 @@ func unsetTarget(ctx context.Context, s *session, repo, platform, name string) i
 
 // unsetApp removes the repo's app called name, whatever its platform.
 func unsetApp(ctx context.Context, s *session, repo, name string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	removed, err := s.client.UnsetApp(ctx, repo, name)
 	switch {
 	case errors.Is(err, api.ErrTargetNotFound):
@@ -336,10 +324,6 @@ func (s *session) reportRemoved(removed api.Unset, name string) int {
 }
 
 func showRepository(ctx context.Context, s *session, repo string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	shown, err := s.client.ShowRepository(ctx, repo)
 	if err != nil {
 		return s.repoFailure(err, repo, "")

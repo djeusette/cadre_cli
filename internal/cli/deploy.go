@@ -67,7 +67,7 @@ var deployChecks = []func(context.Context, *deployment) error{
 }
 
 // runDeploy dispatches `deploy <repo> [--app <name>|--all] [--yes]`.
-func runDeploy(env Env, asJSON bool, args []string) int {
+func runDeploy(env Env, asJSON bool, org string, args []string) int {
 	var flags deployFlags
 	args, flags.yes = splitBoolFlag(args, "--yes")
 	args, flags.all = splitBoolFlag(args, "--all")
@@ -76,7 +76,7 @@ func runDeploy(env Env, asJSON bool, args []string) int {
 		return usageError(env, "deploy")
 	}
 	flags.app = app
-	return runCommand(env, asJSON, "deploy", args, 1, func(ctx context.Context, s *session, a []string) int {
+	return runCommand(env, asJSON, org, "deploy", args, 1, func(ctx context.Context, s *session, a []string) int {
 		return deploy(ctx, s, a[0], flags)
 	})
 }
@@ -84,9 +84,6 @@ func runDeploy(env Env, asJSON bool, args []string) int {
 // deploy reads the repo once and picks the apps it deploys, then takes the Vercel path for Vercel apps and the Fly path
 // for any other pick. Anything else ends here.
 func deploy(ctx context.Context, s *session, repo string, flags deployFlags) int {
-	if !s.requireKey() {
-		return 1
-	}
 	shown, err := s.client.ShowRepository(ctx, repo)
 	if err != nil {
 		return s.repoFailure(err, repo, "")

@@ -51,7 +51,7 @@ const statusBody = `{
 func TestStatusPrintsTheQueueAndProjects(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 200, statusBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -80,7 +80,7 @@ func TestStatusPadsByCharactersNotBytes(t *testing.T) {
 	  {"slug":"a","name":"Ünï","deployed":1,"total":2,"current":{"number":1,"title":"Ü","state":"x","state_label":"Go"},"next_step":{"text":"A","meta":"","pull_requests":[]}},
 	  {"slug":"b","name":"Abc","deployed":1,"total":2,"current":{"number":1,"title":"Ab","state":"x","state_label":"Go"},"next_step":{"text":"B","meta":"","pull_requests":[]}}]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -103,7 +103,7 @@ func TestStatusNamesHeldAndBlockedRows(t *testing.T) {
 	   "unblocks":[{"name":"club-mobile","number":null}],"last_deployed_at":null}],
 	  "nothing_to_ship":[],"not_tracked":[],"projects":[]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -120,7 +120,7 @@ func TestStatusNamesHeldAndBlockedRows(t *testing.T) {
 func TestStatusWithNothing(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 200, `{"can_deploy":[],"nothing_to_ship":[],"not_tracked":[],"projects":[]}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -140,7 +140,7 @@ func TestStatusJSONPrintsTheServersAnswer(t *testing.T) {
 	} {
 		var got statusRequest
 		srv := statusServer(t, 200, statusBody, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(c.args, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
@@ -181,7 +181,7 @@ const projectStatusWant = "Wish reminders · 1 of 4 deployed\n" +
 func TestProjectStatusPrintsMilestones(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 200, projectStatusBody, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status", "wish-reminders"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -203,7 +203,7 @@ func TestProjectStatusNamesAppsGroupsAndEmptyMeta(t *testing.T) {
 	      {"number":6,"url":"u","title":"t","status":"deployed","status_label":"Deployed"}]}],
 	    "next_step":{"text":"Deploy it","meta":"","pull_requests":[]}}]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status", "w"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -220,7 +220,7 @@ func TestProjectStatusNamesAppsGroupsAndEmptyMeta(t *testing.T) {
 
 	archived := `{"slug":"w","name":"Wish","group":"archived","deployed":0,"total":0,"next_step":null,"milestones":[]}`
 	srv = statusServer(t, 200, archived, &got)
-	h = newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h = newHarness(t, srv, colette(), nil)
 	if code := cli.Run([]string{"status", "w"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -232,7 +232,7 @@ func TestProjectStatusNamesAppsGroupsAndEmptyMeta(t *testing.T) {
 func TestProjectStatusUnknownProject(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 404, `{"error":"not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status", "Wish/1"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -249,11 +249,11 @@ func TestStatusNotSignedIn(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 200, `{}`, &got)
 	for _, args := range [][]string{{"status"}, {"status", "wish-reminders"}} {
-		h := newHarness(t, srv, &config.Config{})
+		h := newHarness(t, srv, &config.Config{}, nil)
 		if code := cli.Run(args, h.deps); code != 1 {
 			t.Fatalf("%q: code = %d", args, code)
 		}
-		if want := "Not signed in. Run cadre login --url <url>.\n"; h.errb.String() != want {
+		if want := "Not signed in. Run cadre login.\n"; h.errb.String() != want {
 			t.Errorf("%q: stderr = %q", args, h.errb)
 		}
 	}
@@ -265,7 +265,7 @@ func TestStatusNotSignedIn(t *testing.T) {
 func TestStatusAnOlderServerIsAnError(t *testing.T) {
 	var got statusRequest
 	srv := statusServer(t, 404, `{"error":"not_found"}`, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 1 {
 		t.Fatalf("code = %d", code)
@@ -288,7 +288,7 @@ func TestStatusLastDeployedIsADayInUTCWhateverTheZone(t *testing.T) {
 		  {"number":5,"url":"u","project":null,"slug":null,"milestone":null,"held":false,"blocked_by":null}],
 		  "unblocks":[],"last_deployed_at":"` + sent + `"}],"nothing_to_ship":[],"not_tracked":[],"projects":[]}`
 		srv := statusServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 			t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -305,7 +305,7 @@ func TestStatusHeldAndBlockedTogether(t *testing.T) {
 	  {"number":37,"url":"u","project":"Wish reminders","slug":"w","milestone":"2/4","held":true,"blocked_by":{"name":"api","number":36}}],
 	  "unblocks":[],"last_deployed_at":null}],"nothing_to_ship":[],"not_tracked":[],"projects":[]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -322,7 +322,7 @@ func TestStatusCardWithOnlyALastDeploy(t *testing.T) {
 	  {"number":5,"url":"u","project":null,"slug":null,"milestone":null,"held":false,"blocked_by":null}],
 	  "unblocks":[],"last_deployed_at":"2026-10-20T23:30:00Z"}],"nothing_to_ship":[],"not_tracked":[],"projects":[]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -340,7 +340,7 @@ func TestStatusProjectWithNoCurrentMilestoneOrNextStep(t *testing.T) {
 	  {"slug":"b","name":"Open","deployed":1,"total":2,"current":{"number":2,"title":"Two","state":"x","state_label":"Go"},"next_step":null},
 	  {"slug":"c","name":"Odd","deployed":0,"total":2,"current":null,"next_step":{"text":"Wait","meta":"","pull_requests":[]}}]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -360,7 +360,7 @@ func TestProjectStatusStepWithAnAppAndNoPR(t *testing.T) {
 	  "milestones":[{"number":1,"title":"One","state":"open","state_label":"Open","current":true,
 	    "steps":[{"repo":"colette-mobile","app":"club-mobile","pull_requests":[]}],"next_step":null}]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status", "w"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -378,7 +378,7 @@ func TestStatusRefusedKeyAndServerError(t *testing.T) {
 		want   func(url string) string
 	}{
 		"401 on a project": {[]string{"status", "wish-reminders"}, 401, func(u string) string {
-			return "Your key for " + u + " is no longer valid. Run cadre login --url " + u + ".\n"
+			return msgKeyRefused
 		}},
 		"500 on the queue": {[]string{"status"}, 500, func(u string) string {
 			return "Could not complete the request to " + u + ": the server answered with an unexpected status 500\n"
@@ -386,7 +386,7 @@ func TestStatusRefusedKeyAndServerError(t *testing.T) {
 	} {
 		var got statusRequest
 		srv := statusServer(t, c.status, `{"error":"x"}`, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run(c.args, h.deps); code != 1 {
 			t.Fatalf("%s: code = %d", name, code)
@@ -406,7 +406,7 @@ func TestStatusPadsQueueNamesByCharactersNotBytes(t *testing.T) {
 	   "unblocks":[],"last_deployed_at":null}],
 	  "nothing_to_ship":[],"not_tracked":[],"projects":[]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -429,7 +429,7 @@ func TestStatusAPRWithOnlyOneOfProjectAndMilestoneIsNotLinked(t *testing.T) {
 	   "unblocks":[],"last_deployed_at":null}],
 	  "nothing_to_ship":[],"not_tracked":[],"projects":[]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -448,7 +448,7 @@ func TestStatusProjectsTableShowsTheNextStepTextWithoutItsMeta(t *testing.T) {
 	  {"slug":"a","name":"Abc","deployed":1,"total":2,"current":{"number":1,"title":"Ab","state":"x","state_label":"Go"},
 	   "next_step":{"text":"Deploy api","meta":"ships #418","pull_requests":[]}}]}`
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -489,7 +489,7 @@ func TestStatusSaysWhichProjectsDesignIsNotValidated(t *testing.T) {
 	body = withDesign(t, body, `"name":"None"`, `{"state":"none","approvals":0,"required":2,"canvas_url":null,"project_url":"u"}`)
 	body = withDesign(t, body, `"name":"Empty"`, design("pending", 0))
 	srv := statusServer(t, 200, body, &got)
-	h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+	h := newHarness(t, srv, colette(), nil)
 
 	if code := cli.Run([]string{"status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -510,7 +510,7 @@ func TestProjectStatusSaysTheDesignIsNotValidated(t *testing.T) {
 		var got statusRequest
 		body := withDesign(t, projectStatusBody, `"milestones":[`, design("pending", approvals))
 		srv := statusServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"status", "wish-reminders"}, h.deps); code != 0 {
 			t.Fatalf("code = %d, stderr %q", code, h.errb)
@@ -531,7 +531,7 @@ func TestProjectStatusSaysNothingOfAValidatedOrAbsentDesign(t *testing.T) {
 	} {
 		var got statusRequest
 		srv := statusServer(t, 200, body, &got)
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 
 		if code := cli.Run([]string{"status", "wish-reminders"}, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)

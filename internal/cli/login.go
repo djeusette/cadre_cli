@@ -29,7 +29,11 @@ func runLogin(env Env, asJSON bool, args []string) int {
 		fmt.Fprintln(env.Stderr, msgBadURL)
 		return 2
 	}
-	return runAgainst(env, asJSON, "login", nil, 0, func(config.Config) string { return serverURL }, login)
+	cfgPath, cfg, err := loadConfig(env)
+	if err != nil {
+		return fail(env, err)
+	}
+	return login(context.Background(), newSession(env, asJSON, cfgPath, cfg, config.Login{URL: serverURL}), nil)
 }
 
 func loginURLArg(args []string) (string, bool) {
@@ -56,7 +60,7 @@ func parseServerURL(raw string) (string, bool) {
 }
 
 func login(ctx context.Context, s *session, _ []string) int {
-	started, err := s.client.StartLogin(ctx, computerName(s.env))
+	started, err := s.client.StartLogin(ctx, computerName(s.env), "")
 	if err != nil {
 		return s.failAPI(err)
 	}
@@ -75,8 +79,8 @@ func login(ctx context.Context, s *session, _ []string) int {
 		return s.failAPI(err)
 	}
 
-	saved := config.Config{URL: s.baseURL, APIKey: redeemed.APIKey, Email: redeemed.Email}
-	if err := config.Save(s.cfgPath, saved); err != nil {
+	s.cfg.Put(s.baseURL, config.Login{Organization: organizationSlug(redeemed), URL: s.baseURL, APIKey: redeemed.APIKey, Email: redeemed.Email})
+	if err := config.Save(s.cfgPath, s.cfg); err != nil {
 		return fail(s.env, fmt.Errorf("could not save %s: %w", s.cfgPath, err))
 	}
 
@@ -85,6 +89,14 @@ func login(ctx context.Context, s *session, _ []string) int {
 	}
 	fmt.Fprintf(s.env.Stdout, "Signed in as %s.\n", redeemed.Email)
 	return 0
+}
+
+// organizationSlug is the organization redeem named, or "" when the server named none.
+func organizationSlug(redeemed api.Redeemed) string {
+	if redeemed.Organization == nil {
+		return ""
+	}
+	return redeemed.Organization.Slug
 }
 
 // openBrowser opens uri only when it points at the server the CLI is talking to,

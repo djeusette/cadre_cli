@@ -16,7 +16,10 @@ func getenvFrom(m map[string]string) func(string) string {
 
 func TestSaveWritesPrivateFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cadre", "config.json")
-	want := config.Config{URL: "https://x.test", APIKey: "cadre_abc", Email: "a@b.c"}
+	want := config.Config{
+		Server: "https://www.x.test",
+		Logins: []config.Login{{Organization: "colette", URL: "https://colette.x.test", APIKey: "cadre_abc", Email: "a@b.c"}},
+	}
 
 	if err := config.Save(path, want); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -41,7 +44,7 @@ func TestSaveWritesPrivateFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got.URL != want.URL || got.APIKey != want.APIKey || got.Email != want.Email {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Load = %+v, want %+v", got, want)
 	}
 }
@@ -69,7 +72,7 @@ func TestPathHonorsXDG(t *testing.T) {
 }
 
 func TestBaseURLIsTheStoredURL(t *testing.T) {
-	if got := config.BaseURL(config.Config{URL: "https://cfg.test/"}); got != "https://cfg.test" {
+	if got := config.BaseURL(config.Config{Server: "https://cfg.test/"}); got != "https://cfg.test" {
 		t.Errorf("stored: got %q", got)
 	}
 	if got := config.BaseURL(config.Config{}); got != "" {
@@ -106,6 +109,18 @@ func TestLoadReadsALegacySingleLogin(t *testing.T) {
 	}
 	if len(got.Logins) != 0 {
 		t.Errorf("Logins = %+v, want none", got.Logins)
+	}
+}
+
+func TestLoadNeedsBothOldKeysForALegacyLogin(t *testing.T) {
+	for _, body := range []string{`{"url":"https://x.test"}`, `{"api_key":"cadre_abc"}`} {
+		got, err := config.Load(writeFile(t, body))
+		if err != nil {
+			t.Fatalf("%s: Load: %v", body, err)
+		}
+		if got.Legacy != nil {
+			t.Errorf("%s: Legacy = %+v, want nil", body, got.Legacy)
+		}
 	}
 }
 

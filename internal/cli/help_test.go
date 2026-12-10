@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/djeusette/cadre_cli/internal/cli"
-	"github.com/djeusette/cadre_cli/internal/config"
 )
 
 // What a wrong call of each command prints on stderr: that command's usage, and no other.
@@ -79,7 +78,7 @@ func helpServer(t *testing.T) (*httptest.Server, *int32) {
 // helpFor runs args and fails unless they print a help page on stdout and nothing on stderr. It returns the page.
 func helpFor(t *testing.T, srv *httptest.Server, args ...string) string {
 	t.Helper()
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run(args, h.deps); code != 0 {
 		t.Errorf("%q: code = %d, want 0", args, code)
 	}
@@ -177,7 +176,7 @@ func TestHelpFlagNeverRunsTheCommand(t *testing.T) {
 		{"upgrade", "--help"},
 	} {
 		asked := 0
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		h.terminal("tok", nil, &asked)
 		if code := cli.Run(args, h.deps); code != 0 || !strings.Contains(h.out.String(), "Usage:\n") {
 			t.Errorf("%q: code = %d, stdout %q, stderr %q", args, code, h.out, h.errb)
@@ -197,7 +196,7 @@ func TestHelpFlagNeverRunsTheCommand(t *testing.T) {
 // The help and the README say the same about which config file deploys.
 func TestDeployConfigIsDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -221,7 +220,7 @@ func TestDeployConfigIsDocumentedInStep(t *testing.T) {
 // The help and the README say the same about how a Vercel repo deploys.
 func TestVercelDeployIsDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -250,7 +249,7 @@ func TestVercelDeployIsDocumentedInStep(t *testing.T) {
 // The help and the README say the same about a repo with several apps.
 func TestSeveralAppsAreDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -284,7 +283,7 @@ func TestSeveralAppsAreDocumentedInStep(t *testing.T) {
 // The help and the README say the same about the pull requests the release queue shows Blocked.
 func TestBlockedPullRequestsAreDocumentedInStep(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "deploy"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -343,7 +342,7 @@ func TestAppNamesAreDocumentedInStep(t *testing.T) {
 // The help and the README both name the status line repo show prints.
 func TestRepoShowStatusLineIsDocumented(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "repo", "show"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -369,7 +368,7 @@ func TestVercelIsDocumentedInStep(t *testing.T) {
 	}
 	texts := map[string]string{"README": strings.ReplaceAll(string(readme), "`", "")}
 	for name, args := range map[string][]string{"team add help": {"help", "vercel", "team", "add"}, "repo set help": {"help", "repo", "set"}} {
-		h := newHarness(t, srv, nil)
+		h := newHarness(t, srv, nil, nil)
 		if code := cli.Run(args, h.deps); code != 0 {
 			t.Fatalf("%s: code = %d, stderr %q", name, code, h.errb)
 		}
@@ -392,7 +391,7 @@ func TestVercelIsDocumentedInStep(t *testing.T) {
 
 func TestHelpNeedsNoConfig(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	h.deps.Getenv = func(string) string { return "" } // no XDG_CONFIG_HOME or HOME: the config can't be found
 
 	if code := cli.Run([]string{"whoami", "--help"}, h.deps); code != 0 {
@@ -434,7 +433,7 @@ func TestUnknownCommand(t *testing.T) {
 		{[]string{"fly", "org", "list"}, "cadre fly org has no list command.\nRun cadre help fly org to see its commands.\n"},
 		{[]string{"fly", "org", "ad", "acme"}, "cadre fly org has no ad command.\nDid you mean cadre fly org add?\nRun cadre help fly org to see its commands.\n"},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(c.args, h.deps); code != 2 {
 			t.Errorf("%q: code = %d, want 2", c.args, code)
 		}
@@ -479,7 +478,7 @@ func TestWrongArgumentsPrintThatCommandsUsage(t *testing.T) {
 		{[]string{"vercel", "team", "remove"}, usageVercelTeamRemove},
 		{[]string{"upgrade", "now"}, usageUpgrade},
 	} {
-		h := newHarness(t, srv, &config.Config{APIKey: "cadre_abc"})
+		h := newHarness(t, srv, colette(), nil)
 		if code := cli.Run(c.args, h.deps); code != 2 {
 			t.Errorf("%q: code = %d, want 2", c.args, code)
 		}
@@ -583,7 +582,7 @@ func TestProjectCreateHelpGivesArtifactDesignLinks(t *testing.T) {
 // The help and the README both say cadre status names a design that isn't validated.
 func TestStatusDesignWarningIsDocumented(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "status"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}
@@ -603,7 +602,7 @@ func TestStatusDesignWarningIsDocumented(t *testing.T) {
 // The help and the README both say login names the key after this computer.
 func TestLoginNamesTheKeyIsDocumented(t *testing.T) {
 	srv, _ := helpServer(t)
-	h := newHarness(t, srv, nil)
+	h := newHarness(t, srv, nil, nil)
 	if code := cli.Run([]string{"help", "login"}, h.deps); code != 0 {
 		t.Fatalf("code = %d, stderr %q", code, h.errb)
 	}

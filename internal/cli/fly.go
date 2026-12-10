@@ -19,11 +19,11 @@ import (
 
 const (
 	msgNoToken = "No token given. Pipe it in, or type it when asked."
-	msgHTTPS   = "Cadre sends a key or a token over https only. Sign in to an https address first: cadre login --url https://<your cadre>."
+	msgHTTPS   = "Cadre sends a key or a token over https only. Sign in to an https address first."
 )
 
 // runFly dispatches `fly org add <org>` and `fly org remove <org>`.
-func runFly(env Env, asJSON bool, args []string) int {
+func runFly(env Env, asJSON bool, org string, args []string) int {
 	switch {
 	case len(args) == 0:
 		return showHelp(env, []string{"fly"})
@@ -35,11 +35,11 @@ func runFly(env Env, asJSON bool, args []string) int {
 	rest := args[2:]
 	switch args[1] {
 	case "add":
-		return runCommand(env, asJSON, "fly org add", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "fly org add", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return addAccount(ctx, s, "fly", "org", a[0])
 		})
 	case "remove":
-		return runCommand(env, asJSON, "fly org remove", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "fly org remove", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return removeAccount(ctx, s, "fly", "org", a[0])
 		})
 	default:
@@ -50,10 +50,6 @@ func runFly(env Env, asJSON bool, args []string) int {
 // addAccount connects the platform's account name with a token read from stdin or the terminal. noun is what the
 // platform calls the account: org or team.
 func addAccount(ctx context.Context, s *session, platform, noun, name string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	token, err := s.readToken(name)
 	if err != nil {
 		fmt.Fprintf(s.env.Stderr, "Could not read the token: %v\n", err)
@@ -111,10 +107,6 @@ func sendsSafely(address string) bool {
 }
 
 func removeAccount(ctx context.Context, s *session, platform, noun, name string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	removed, err := s.client.RemoveAccount(ctx, platform, name)
 	if err != nil {
 		return s.accountFailure(err, platform, noun, name)

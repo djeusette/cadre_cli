@@ -7,10 +7,6 @@ import (
 )
 
 func whoami(ctx context.Context, s *session, _ []string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	me, err := s.client.Me(ctx)
 	if err != nil {
 		return s.failAPI(err)

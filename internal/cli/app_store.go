@@ -20,7 +20,7 @@ const (
 )
 
 // runAppStore dispatches `app-store key add <key-id> --issuer <issuer-id>` and `app-store key remove <key-id>`.
-func runAppStore(env Env, asJSON bool, args []string) int {
+func runAppStore(env Env, asJSON bool, org string, args []string) int {
 	switch {
 	case len(args) == 0:
 		return showHelp(env, []string{"app-store"})
@@ -39,14 +39,14 @@ func runAppStore(env Env, asJSON bool, args []string) int {
 		if blankArgument(rest) {
 			return usageError(env, "app-store key add")
 		}
-		return runCommand(env, asJSON, "app-store key add", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "app-store key add", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return addAppStoreKey(ctx, s, strings.ToUpper(strings.TrimSpace(a[0])), issuer)
 		})
 	case "remove":
 		if blankArgument(rest) {
 			return usageError(env, "app-store key remove")
 		}
-		return runCommand(env, asJSON, "app-store key remove", rest, 1, func(ctx context.Context, s *session, a []string) int {
+		return runCommand(env, asJSON, org, "app-store key remove", rest, 1, func(ctx context.Context, s *session, a []string) int {
 			return removeAccount(ctx, s, "app_store", "Connect key", strings.ToUpper(strings.TrimSpace(a[0])))
 		})
 	default:
@@ -57,9 +57,6 @@ func runAppStore(env Env, asJSON bool, args []string) int {
 // addAppStoreKey connects the App Store Connect key keyID, whose .p8 file is read from stdin or at a path asked for.
 // The token the server gets is a JSON object with the issuer and the key's text.
 func addAppStoreKey(ctx context.Context, s *session, keyID, issuer string) int {
-	if !s.requireKey() {
-		return 1
-	}
 	pem, ok := s.keyFileText("Path to AuthKey_" + keyID + ".p8: ")
 	if !ok {
 		return 1

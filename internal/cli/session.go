@@ -12,64 +12,77 @@ import (
 	"github.com/djeusette/cadre_cli/internal/config"
 )
 
-const msgNotSignedIn = "Not signed in. Run cadre login --url <url>."
-
-// session is what a command needs once the config is loaded.
+// session is what a command needs once the config is loaded and a login picked.
 type session struct {
 	env     Env
 	asJSON  bool
 	cfgPath string
 	cfg     config.Config
+	login   config.Login
 	baseURL string
 	client  *api.Client
 }
 
 type command func(ctx context.Context, s *session, args []string) int
 
-// runCommand checks the argument count of the named command, loads the config and runs cmd against the stored server.
-func runCommand(env Env, asJSON bool, name string, args []string, wantArgs int, cmd command) int {
-	return runAgainst(env, asJSON, name, args, wantArgs, config.BaseURL, cmd)
-}
-
-// runAgainst is runCommand with the server URL taken from serverURL(config) instead.
-func runAgainst(env Env, asJSON bool, name string, args []string, wantArgs int, serverURL func(config.Config) string, cmd command) int {
+// runCommand checks the argument count of the named command, loads the config, picks the login that org names or
+// the resolver finds, and runs cmd against that login's address with its key.
+func runCommand(env Env, asJSON bool, org, name string, args []string, wantArgs int, cmd command) int {
 	if len(args) != wantArgs {
 		return usageError(env, name)
 	}
+	cfgPath, cfg, err := loadConfig(env)
+	if err != nil {
+		return fail(env, err)
+	}
 
+	ctx := context.Background()
+	login, from, err := resolve(ctx, env, &cfg, cfgPath, org)
+	if err != nil {
+		return failPick(env, err)
+	}
+	if from == fromEnv && len(cfg.Logins) > 1 {
+		fmt.Fprintf(env.Stderr, "Using %s (CADRE_ORG).\n", login.Organization)
+	}
+	return cmd(ctx, newSession(env, asJSON, cfgPath, cfg, login), args)
+}
+
+func loadConfig(env Env) (string, config.Config, error) {
 	cfgPath, err := config.Path(env.Getenv)
 	if err != nil {
-		return fail(env, err)
+		return "", config.Config{}, err
 	}
 	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return fail(env, err)
-	}
+	return cfgPath, cfg, err
+}
 
-	baseURL := serverURL(cfg)
-	s := &session{
+// newSession talks to login's address with login's key, and to no other address.
+func newSession(env Env, asJSON bool, cfgPath string, cfg config.Config, login config.Login) *session {
+	baseURL := strings.TrimRight(login.URL, "/")
+	return &session{
 		env:     env,
 		asJSON:  asJSON,
 		cfgPath: cfgPath,
 		cfg:     cfg,
+		login:   login,
 		baseURL: baseURL,
 		client: &api.Client{
 			BaseURL:   baseURL,
-			APIKey:    keyFor(cfg, baseURL),
+			APIKey:    login.APIKey,
 			UserAgent: "cadre-cli/" + env.Version,
 			HTTP:      env.HTTP,
 		},
 	}
-	return cmd(context.Background(), s, args)
 }
 
-// keyFor returns the stored API key only when baseURL is the server that issued it,
-// so logging in to another server never sends it the key.
-func keyFor(cfg config.Config, baseURL string) string {
-	if strings.TrimRight(cfg.URL, "/") != baseURL {
-		return ""
+// failPick prints why no login was picked and returns 2 for a wrong call, else 1.
+func failPick(env Env, err error) int {
+	fmt.Fprintln(env.Stderr, err)
+	var pick *pickError
+	if errors.As(err, &pick) && pick.usage {
+		return 2
 	}
-	return cfg.APIKey
+	return 1
 }
 
 // progress is where status lines go: stdout, or stderr when stdout carries JSON.
@@ -80,22 +93,13 @@ func (s *session) progress() io.Writer {
 	return s.env.Stdout
 }
 
-// requireKey reports whether there is an API key for the server in use, and says so if not.
-func (s *session) requireKey() bool {
-	if s.client.APIKey == "" || s.baseURL == "" {
-		fmt.Fprintln(s.env.Stderr, msgNotSignedIn)
-		return false
-	}
-	return true
-}
-
 // failAPI prints a failed API call to stderr and returns exit code 1.
 func (s *session) failAPI(err error) int {
 	var verr *api.ValidationError
 	var limited *api.RateLimitedError
 	switch {
 	case errors.Is(err, api.ErrUnauthorized):
-		fmt.Fprintf(s.env.Stderr, "Your key for %s is no longer valid. Run cadre login --url %s.\n", s.baseURL, s.baseURL)
+		fmt.Fprintf(s.env.Stderr, "Your key for %[1]s is no longer valid. Run cadre login --org %[1]s, or cadre logout --org %[1]s to drop it.\n", s.login.Organization)
 	case errors.As(err, &limited):
 		fmt.Fprintf(s.env.Stderr, "Too many requests to %s from this address. %s\n", s.baseURL, tryAgain(limited.RetryAfter))
 	case errors.As(err, &verr):

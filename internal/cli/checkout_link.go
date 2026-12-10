@@ -18,10 +18,6 @@ import (
 // repo's Deploy button opens Claude Desktop there. It sends the main checkout, even from a linked worktree, and says
 // when that checkout's AGENTS.md has no Skills table.
 func runCheckoutLink(ctx context.Context, s *session, _ []string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	repository, path, err := mainCheckout(ctx)
 	if errors.Is(err, git.ErrNotACheckout) {
 		fmt.Fprintln(s.env.Stderr, "This folder isn't a checkout with an origin. Run cadre link in one.")

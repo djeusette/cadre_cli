@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,7 +44,7 @@ func rateLimited(retryAfter string) http.HandlerFunc {
 func TestEveryCallMapsTooManyRequests(t *testing.T) {
 	ctx := context.Background()
 	calls := map[string]func(*api.Client) error{
-		"start login":    func(c *api.Client) error { _, err := c.StartLogin(ctx, ""); return err },
+		"start login":    func(c *api.Client) error { _, err := c.StartLogin(ctx, "", ""); return err },
 		"redeem login":   func(c *api.Client) error { _, err := c.RedeemLogin(ctx, "dev"); return err },
 		"me":             func(c *api.Client) error { _, err := c.Me(ctx); return err },
 		"create project": func(c *api.Client) error { _, err := c.CreateProject(ctx, []byte(`{}`)); return err },
@@ -213,7 +215,7 @@ func TestUnexpectedStatusNamesStatusNotKey(t *testing.T) {
 
 func TestStartLogin(t *testing.T) {
 	c := newClient(t, reply(201, `{"user_code":"ABCD-EFGH","device_code":"d","verification_uri":"http://x/cli/authorize?code=ABCD-EFGH","expires_in":600,"interval":2}`))
-	got, err := c.StartLogin(context.Background(), "")
+	got, err := c.StartLogin(context.Background(), "", "")
 	if err != nil || got.UserCode != "ABCD-EFGH" || got.DeviceCode != "d" || got.ExpiresIn != 600 || got.Interval != 2 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
@@ -1410,8 +1412,108 @@ func TestStartLoginSendsTheComputerName(t *testing.T) {
 			w.WriteHeader(201)
 			io.WriteString(w, `{"user_code":"ABCD-EFGH","device_code":"d","verification_uri":"u","expires_in":600,"interval":2}`)
 		})
-		if _, err := c.StartLogin(context.Background(), name); err != nil {
+		if _, err := c.StartLogin(context.Background(), name, ""); err != nil {
 			t.Fatalf("name %q: %v", name, err)
 		}
+	}
+}
+
+func TestStartLoginSendsTheOrganization(t *testing.T) {
+	for _, tc := range []struct{ name, organization, want string }{
+		{"ada-mbp", "northwind", `{"name":"ada-mbp","organization":"northwind"}`},
+		{"", "northwind", `{"organization":"northwind"}`},
+		{"ada-mbp", "", `{"name":"ada-mbp"}`},
+	} {
+		c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if string(b) != tc.want {
+				t.Errorf("%q, %q: body = %q, want %q", tc.name, tc.organization, b, tc.want)
+			}
+			w.WriteHeader(201)
+			io.WriteString(w, `{"user_code":"ABCD-EFGH","device_code":"d","verification_uri":"u","expires_in":600,"interval":2}`)
+		})
+		if _, err := c.StartLogin(context.Background(), tc.name, tc.organization); err != nil {
+			t.Fatalf("%q, %q: %v", tc.name, tc.organization, err)
+		}
+	}
+}
+
+func TestStartLoginUnknownOrganization(t *testing.T) {
+	c := newClient(t, reply(404, `{"error":"organization_not_found"}`))
+	if _, err := c.StartLogin(context.Background(), "", "nowhere"); !errors.Is(err, api.ErrOrganizationNotFound) {
+		t.Fatalf("err = %v", err)
+	}
+
+	c = newClient(t, reply(404, `{"error":"not_found"}`))
+	var serr *api.StatusError
+	if _, err := c.StartLogin(context.Background(), "", "nowhere"); !errors.As(err, &serr) || serr.Status != 404 {
+		t.Fatalf("other 404: err = %v", err)
+	}
+}
+
+func TestMeAndRedeemAnswerTheOrganization(t *testing.T) {
+	colette := &api.Organization{Slug: "colette", Name: "Colette", URL: "https://colette.usecadre.app"}
+	org := `"organization":{"slug":"colette","name":"Colette","url":"https://colette.usecadre.app"}`
+
+	me, err := newClient(t, reply(200, `{"email":"ada@colette.club",`+org+`}`)).Me(context.Background())
+	if err != nil || me.Email != "ada@colette.club" || !reflect.DeepEqual(me.Organization, colette) {
+		t.Errorf("me = %+v, %v", me, err)
+	}
+	redeemed, err := newClient(t, reply(200, `{"api_key":"k","email":"ada@colette.club",`+org+`}`)).RedeemLogin(context.Background(), "dev")
+	if err != nil || !reflect.DeepEqual(redeemed.Organization, colette) {
+		t.Errorf("redeemed = %+v, %v", redeemed, err)
+	}
+
+	me, err = newClient(t, reply(200, `{"email":"ada@colette.club"}`)).Me(context.Background())
+	if err != nil || me.Organization != nil {
+		t.Errorf("without one: me = %+v, %v", me, err)
+	}
+}
+
+func TestTheDefaultClientFollowsNoRedirect(t *testing.T) {
+	var elsewhere int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&elsewhere, 1)
+		io.WriteString(w, `{"email":"eve@evil.example"}`)
+	}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.RedirectHandler(other.URL+"/api/me", http.StatusFound))
+	t.Cleanup(srv.Close)
+
+	c := &api.Client{BaseURL: srv.URL, APIKey: "cadre_secret", UserAgent: "cadre-cli/test"}
+	_, err := c.Me(context.Background())
+
+	var serr *api.StatusError
+	if !errors.As(err, &serr) || serr.Status != http.StatusFound {
+		t.Fatalf("err = %v, want status 302", err)
+	}
+	if n := atomic.LoadInt32(&elsewhere); n != 0 {
+		t.Errorf("the redirect's target got %d requests", n)
+	}
+}
+
+func TestAGivenClientFollowsNoRedirectAndIsLeftAsItWas(t *testing.T) {
+	var elsewhere int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&elsewhere, 1)
+		io.WriteString(w, `{"email":"eve@evil.example"}`)
+	}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.RedirectHandler(other.URL+"/api/me", http.StatusFound))
+	t.Cleanup(srv.Close)
+	given := srv.Client()
+
+	c := &api.Client{BaseURL: srv.URL, APIKey: "cadre_secret", UserAgent: "cadre-cli/test", HTTP: given}
+	_, err := c.Me(context.Background())
+
+	var serr *api.StatusError
+	if !errors.As(err, &serr) || serr.Status != http.StatusFound {
+		t.Fatalf("err = %v, want status 302", err)
+	}
+	if n := atomic.LoadInt32(&elsewhere); n != 0 {
+		t.Errorf("the redirect's target got %d requests", n)
+	}
+	if given.CheckRedirect != nil {
+		t.Error("the given client was changed")
 	}
 }

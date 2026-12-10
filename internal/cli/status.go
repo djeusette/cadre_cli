@@ -11,19 +11,16 @@ import (
 )
 
 // runStatus is `cadre status [<project>]`: the queue and the active projects, or one project's milestones.
-func runStatus(env Env, asJSON bool, args []string) int {
+func runStatus(env Env, asJSON bool, org string, args []string) int {
 	if len(args) == 0 {
-		return runCommand(env, asJSON, "status", args, 0, showStatus)
+		return runCommand(env, asJSON, org, "status", args, 0, showStatus)
 	}
-	return runCommand(env, asJSON, "status", args, 1, func(ctx context.Context, s *session, a []string) int {
+	return runCommand(env, asJSON, org, "status", args, 1, func(ctx context.Context, s *session, a []string) int {
 		return showProjectStatus(ctx, s, a[0])
 	})
 }
 
 func showStatus(ctx context.Context, s *session, _ []string) int {
-	if !s.requireKey() {
-		return 1
-	}
 	shown, err := s.client.Status(ctx)
 	if err != nil {
 		return s.failAPI(err)
@@ -37,9 +34,6 @@ func showStatus(ctx context.Context, s *session, _ []string) int {
 }
 
 func showProjectStatus(ctx context.Context, s *session, slug string) int {
-	if !s.requireKey() {
-		return 1
-	}
 	shown, err := s.client.ProjectStatus(ctx, slug)
 	if errors.Is(err, api.ErrProjectNotFound) {
 		return s.projectNotFound(slug)

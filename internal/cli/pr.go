@@ -9,17 +9,17 @@ import (
 )
 
 // runPr dispatches `pr link <pr-url> (<project>/<n> [--app <name>]|--none)`.
-func runPr(env Env, asJSON bool, args []string) int {
+func runPr(env Env, asJSON bool, org string, args []string) int {
 	switch {
 	case len(args) == 0:
 		return showHelp(env, []string{"pr"})
 	case args[0] != "link":
 		return unknownCommand(env, "pr", args[0])
 	}
-	return runLink(env, asJSON, args[1:])
+	return runLink(env, asJSON, org, args[1:])
 }
 
-func runLink(env Env, asJSON bool, args []string) int {
+func runLink(env Env, asJSON bool, org string, args []string) int {
 	args, none := splitBoolFlag(args, "--none")
 	app, args, ok := takeFlag(args, "--app")
 	if !ok || (app != "" && none) || len(args) == 0 {
@@ -33,7 +33,7 @@ func runLink(env Env, asJSON bool, args []string) int {
 	link := func(ctx context.Context, s *session, _ []string) int {
 		return linkPullRequest(ctx, s, prURL, milestone, app)
 	}
-	return runCommand(env, asJSON, "pr link", rest, 0, link)
+	return runCommand(env, asJSON, org, "pr link", rest, 0, link)
 }
 
 // linkTarget takes the milestone a link names from the arguments after the URL: none with --none, or else the
@@ -53,10 +53,6 @@ func linkTarget(rest []string, none bool) (*string, []string, bool) {
 }
 
 func linkPullRequest(ctx context.Context, s *session, prURL string, milestone *string, app string) int {
-	if !s.requireKey() {
-		return 1
-	}
-
 	linked, err := s.client.LinkPullRequest(ctx, prURL, milestone, app)
 	switch {
 	case errors.Is(err, api.ErrMilestoneNotFound) && milestone != nil:
