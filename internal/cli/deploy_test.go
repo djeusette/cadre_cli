@@ -1445,6 +1445,7 @@ func TestDeployRefusesANameTwoAppsAnswerTo(t *testing.T) {
 	r.assertRefused(r.deploy("--app", "old"), "colette-api has no app old. Its apps: kinfield, kinfield-family.\n")
 }
 
+// The tie stands even when a third app has the name as its Fly app: the next level is not tried.
 func TestDeployRefusesANameTwoAppsAnswerToEvenWhenAnotherAppIsOnIt(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
@@ -2120,6 +2121,7 @@ func TestDeployAppNamingAMobileApp(t *testing.T) {
 	r.assertRefused(code, refusedMobileStore)
 }
 
+// A mobile app is found by a former name too, and still goes through the stores.
 func TestDeployAppNamingAMobileAppByAFormerName(t *testing.T) {
 	r := newDeployRig(t)
 	r.targets = flyTarget + "," + strings.Replace(mobileTarget, `"name":"club-mobile",`, `"name":"club-mobile","former_names":["club-app"],`, 1)

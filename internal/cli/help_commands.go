@@ -450,7 +450,8 @@ A mobile app deploys nothing: its releases go through the stores. For a repo
 whose apps are all mobile, or with --app naming a mobile app, cadre says so
 and exits 1 before it looks at git. A repo with other apps deploys those.`,
 				flags: []helpRow{
-					{"--app <name>", "Deploy that app alone, by any name it has"},
+					{"--app <name>", "Deploy that app alone, by its name, a former name,"},
+					{"", "or its Fly app or Vercel project"},
 					{"--all", "Deploy every app of the repo"},
 					{"--yes", "Go on without asking about what is listed before the deploy"},
 					{"--json", "Print one JSON object per app deployed, and all else on stderr"},

@@ -6,10 +6,12 @@ import (
 	"github.com/djeusette/cadre_cli/internal/api"
 )
 
+// flyNamed is a Fly target named name, whose Fly app is app, with the former names given.
 func flyNamed(name, app string, former ...string) api.Target {
 	return api.Target{Platform: "fly", Name: name, Settings: map[string]any{"app": app}, FormerNames: former}
 }
 
+// vercelNamed is a Vercel target named name, with the settings that name its project.
 func vercelNamed(name, project, projectName, projectID string) api.Target {
 	return api.Target{Platform: "vercel", Name: name, Settings: map[string]any{
 		"project": project, "project_name": projectName, "project_id": projectID,
@@ -38,7 +40,7 @@ func TestResolveApp(t *testing.T) {
 		{"a mobile app's former name", []api.Target{mobile}, "club-app", "club"},
 		{"a mobile app's settings", []api.Target{mobile}, "ignored", ""},
 		{"an unknown name", []api.Target{flyNamed("api", "api")}, "nope", ""},
-		{"an empty name", []api.Target{flyNamed("api", "api")}, "", ""},
+		{"an empty name", []api.Target{flyNamed("api", "api"), {Platform: "fly"}}, "", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

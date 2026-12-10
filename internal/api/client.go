@@ -587,14 +587,12 @@ type Repository struct {
 // Target is a repo's deploy target on one platform. Repo is empty in a Repository's targets.
 // Tracked is whether cadre can read that platform's deploys. Raw holds the response body as received.
 type Target struct {
-	Repo     string `json:"repo"`
-	Platform string `json:"platform"`
-	Name     string `json:"name"` // the app's name, unique in its repo; a cadre older than increment 23 may answer null on Fly
-	// FormerNames are the names the app had before it was renamed; empty when it never was, and when the server predates renames.
-	FormerNames []string       `json:"former_names"`
-	Settings    map[string]any `json:"settings"`
-	Tracked     bool           `json:"tracked"`
-	Account     *string        `json:"account"` // the platform account that reads it, or nil
+	Repo     string         `json:"repo"`
+	Platform string         `json:"platform"`
+	Name     string         `json:"name"` // the app's name, unique in its repo; a cadre older than increment 23 may answer null on Fly
+	Settings map[string]any `json:"settings"`
+	Tracked  bool           `json:"tracked"`
+	Account  *string        `json:"account"` // the platform account that reads it, or nil
 	// LastDeploy is the latest deploy cadre saw, or nil when it saw none (or the server predates deploys).
 	LastDeploy *LastDeploy `json:"last_deploy"`
 	// StatusURL is the URL cadre checks to tell whether the app is live, or empty. Live is "live", "not_live",
@@ -608,6 +606,8 @@ type Target struct {
 	// Stores are a mobile app's stores, each with the build that is public there; empty on other platforms.
 	Stores []TargetStore `json:"stores"`
 	Raw    []byte        `json:"-"`
+
+	FormerNames []string `json:"former_names"` // the names it had before it was renamed; empty when never, or on an older server
 }
 
 // TargetStore is one store a mobile app is sold on. PublicBuild is nil until cadre has seen a build there.
