@@ -123,6 +123,7 @@ const (
 // last_deploy value as JSON.
 type rigApp struct {
 	name, project, projectID, dir, team, last, statusURL string
+	emptyProjectID                                       bool // sends "project_id": "" rather than leaving the key out
 }
 
 func (a rigApp) json() string {
@@ -135,7 +136,7 @@ func (a rigApp) json() string {
 		statusURL = jsonString(a.statusURL)
 	}
 	settings := `"project":` + jsonString(a.project) + `,"dir":` + jsonString(a.dir)
-	if a.projectID != "" {
+	if a.projectID != "" || a.emptyProjectID {
 		settings += `,"project_id":` + jsonString(a.projectID)
 	}
 	return fmt.Sprintf(`{"platform":"vercel","name":%s,"settings":{%s},"tracked":true,"account":%s,"last_deploy":%s,"status_url":%s}`,
@@ -346,15 +347,20 @@ func TestVercelDeployBuildsEveryAppThenPromotes(t *testing.T) {
 }
 
 func TestVercelDeployProjectReference(t *testing.T) {
-	for name, tc := range map[string]struct{ projectID, want string }{
-		"a target with project_id deploys with --project <id>":  {"prj_123", "prj_123"},
-		"a target without one deploys with --project <project>": {"", "web-name"},
+	for name, tc := range map[string]struct {
+		projectID, want string
+		empty           bool
+	}{
+		"a target with an empty project_id deploys with --project <project>": {"", "web-name", true},
+		"a target with project_id deploys with --project <id>":               {"prj_123", "prj_123", false},
+		"a target without one deploys with --project <project>":              {"", "web-name", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newVercelRig(t)
 			r.h.deps.Stdin = strings.NewReader("for vercel\n")
 			r.app("web").project = "web-name"
 			r.app("web").projectID = tc.projectID
+			r.app("web").emptyProjectID = tc.empty
 
 			if code := r.deploy("--all"); code != 0 {
 				t.Fatalf("code = %d, stderr %q", code, r.h.errb)
