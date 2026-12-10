@@ -122,7 +122,8 @@ const (
 // rigApp is one Vercel target the rig's server answers with. An empty team goes out as null, and last is the
 // last_deploy value as JSON.
 type rigApp struct {
-	name, project, dir, team, last, statusURL string
+	name, project, projectID, dir, team, last, statusURL string
+	emptyProjectID                                       bool // sends "project_id": "" rather than leaving the key out
 }
 
 func (a rigApp) json() string {
@@ -134,8 +135,12 @@ func (a rigApp) json() string {
 	if a.statusURL != "" {
 		statusURL = jsonString(a.statusURL)
 	}
-	return fmt.Sprintf(`{"platform":"vercel","name":%s,"settings":{"project":%s,"dir":%s},"tracked":true,"account":%s,"last_deploy":%s,"status_url":%s}`,
-		jsonString(a.name), jsonString(a.project), jsonString(a.dir), team, a.last, statusURL)
+	settings := `"project":` + jsonString(a.project) + `,"dir":` + jsonString(a.dir)
+	if a.projectID != "" || a.emptyProjectID {
+		settings += `,"project_id":` + jsonString(a.projectID)
+	}
+	return fmt.Sprintf(`{"platform":"vercel","name":%s,"settings":{%s},"tracked":true,"account":%s,"last_deploy":%s,"status_url":%s}`,
+		jsonString(a.name), settings, team, a.last, statusURL)
 }
 
 func jsonString(s string) string {
@@ -339,6 +344,32 @@ func TestVercelDeployBuildsEveryAppThenPromotes(t *testing.T) {
 		t.Errorf("stderr = %q, want none of vercel's output", r.h.errb)
 	}
 	r.assertNoDeploy()
+}
+
+func TestVercelDeployProjectReference(t *testing.T) {
+	for name, tc := range map[string]struct {
+		projectID, want string
+		empty           bool
+	}{
+		"a target with an empty project_id deploys with --project <project>": {"", "web-name", true},
+		"a target with project_id deploys with --project <id>":               {"prj_123", "prj_123", false},
+		"a target without one deploys with --project <project>":              {"", "web-name", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newVercelRig(t)
+			r.h.deps.Stdin = strings.NewReader("for vercel\n")
+			r.app("web").project = "web-name"
+			r.app("web").projectID = tc.projectID
+			r.app("web").emptyProjectID = tc.empty
+
+			if code := r.deploy("--all"); code != 0 {
+				t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+			}
+			if want := buildCall(r.folder("apps/web"), tc.want, "colette-club"); !slices.Contains(r.calls(), want) {
+				t.Errorf("calls = %q, want %q", r.calls(), want)
+			}
+		})
+	}
 }
 
 // An app at the repo's root builds at the top level, wherever in the checkout cadre runs.

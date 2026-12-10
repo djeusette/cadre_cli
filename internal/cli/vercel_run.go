@@ -30,7 +30,7 @@ func (s *session) buildThenPromote(ctx context.Context, v *vercelDeployment) int
 	builds := make([]*vercelCall, len(v.apps))
 	for i, app := range v.apps {
 		builds[i] = v.call(ctx, app, "deploy", "--prod", "--skip-domain", "--yes", "--non-interactive", "--json",
-			"--project", app.project, "--scope", app.team)
+			"--project", app.ref, "--scope", app.team)
 	}
 	fmt.Fprintf(s.progress(), "Building %s for %s.\n", v.commit[:7], appNames(v.apps))
 	w.run(builds...)
