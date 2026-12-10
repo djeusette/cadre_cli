@@ -32,6 +32,7 @@ var fullSHA = regexp.MustCompile(`\A[0-9a-fA-F]{40}\z`)
 // vercelApp is one of the repo's Vercel targets, as cadre stores it.
 type vercelApp struct {
 	name, project, dir, team string
+	ref                      string // what --project gets: Vercel's project id when cadre has it, else project
 	live                     string // the commit of its last deploy, or empty when there is none to compare
 	statusURL                string // the target's, or empty
 }
@@ -117,6 +118,10 @@ func findVercelApps(_ context.Context, v *vercelDeployment) error {
 func vercelAppOf(t api.Target) vercelApp {
 	app := vercelApp{name: t.Name, statusURL: t.StatusURL}
 	app.project, _ = t.Settings["project"].(string)
+	app.ref = app.project
+	if id, _ := t.Settings["project_id"].(string); id != "" {
+		app.ref = id
+	}
 	app.dir, _ = t.Settings["dir"].(string)
 	if t.Account != nil {
 		app.team = *t.Account
