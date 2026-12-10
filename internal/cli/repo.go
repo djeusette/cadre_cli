@@ -12,7 +12,7 @@ import (
 )
 
 // runRepo dispatches `repo set <repo> (--fly-app <app> [--name <app>] [--fly-config <file>]
-// [--status-url <url>|--no-status-url]|--vercel-project <id> --name <app> --vercel-dir <folder>
+// [--status-url <url>|--no-status-url]|--vercel-project <id> [--name <app>] --vercel-dir <folder>
 // [--status-url <url>|--no-status-url]|--platform <name>|[--app-store-app <id>] [--play-package <name>] [--name <app>])`,
 // `repo unset <repo> (--name <app>|--platform <name> [--name <app>])` and `repo show <repo>`.
 func runRepo(env Env, asJSON bool, org string, args []string) int {
@@ -87,7 +87,7 @@ func takeRepoSetFlags(args []string) (repoSetFlags, []string, bool) {
 		(f.statusURL == "" || !f.noStatusURL) &&
 		(f.vercelProject != "" || f.vercelDir == "") &&
 		(f.vercelProject != "" || f.flyApp != "" || f.mobileForm() != "" || f.name == "") &&
-		(f.vercelProject == "" || (f.name != "" && f.vercelDir != "" && f.flyConfig == ""))
+		(f.vercelProject == "" || (f.vercelDir != "" && f.flyConfig == ""))
 	return f, args, valid
 }
 

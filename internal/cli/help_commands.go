@@ -220,6 +220,7 @@ hand changes with it.`,
 				forms: []string{
 					"<repo> --fly-app <app> [--name <app>] [--fly-config <file>]",
 					"<repo> --vercel-project <id> --name <app> --vercel-dir <folder>",
+					"<repo> --vercel-project <id> --vercel-dir <folder>",
 					"<repo> --platform <name>",
 					"<repo> [--app-store-app <id>] [--play-package <name>]",
 				},
@@ -235,8 +236,10 @@ another. Set a name again to change that app; --fly-app with another name adds
 an app, and says so.
 
 A repo can have several Vercel apps, one per --name. Give each its project id
-and the folder it builds from, and set it again to change it. Vercel projects
-are found through the teams connected with cadre vercel team add.
+and the folder it builds from, and set it again to change it. A new app needs
+--name; left out, the app that already has that project keeps its name.
+Vercel projects are found through the teams connected with cadre vercel
+team add.
 
 With neither --status-url nor --no-status-url, an app takes its platform's
 default: a Vercel project's production domain when it answers, and none on Fly,
@@ -255,7 +258,7 @@ key add and cadre google-play account add. repo show lists each store's build.
 					{"--status-url <url>", "An https URL cadre checks to tell if the app is live"},
 					{"--no-status-url", "Set no status URL, not the platform's default"},
 					{"--vercel-project <id>", "Connect the repo to a Vercel project cadre tracks"},
-					{"--name <app>", "The app's name: required on Vercel, else the Fly app's"},
+					{"--name <app>", "The app's name: on Vercel, needed for a new app"},
 					{"--vercel-dir <folder>", "The folder the app deploys from. Vercel only"},
 					{"--app-store-app <id>", "Connect a mobile app to its App Store app"},
 					{"--play-package <name>", "Connect a mobile app to its Google Play package"},

@@ -26,7 +26,7 @@ const (
 	usageSpecPull         = "Usage: cadre spec pull <project>/<n> [-o <file>]\nRun cadre help spec pull for details.\n"
 	usageSpecPush         = "Usage: cadre spec push <project>/<n> <file> [--base <version>]\nRun cadre help spec push for details.\n"
 	usagePrLink           = "Usage: cadre pr link <pr-url> <project>/<n> [--app <name>]\n       cadre pr link <pr-url> --none\nRun cadre help pr link for details.\n"
-	usageRepoSet          = "Usage: cadre repo set <repo> --fly-app <app> [--name <app>] [--fly-config <file>]\n       cadre repo set <repo> --vercel-project <id> --name <app> --vercel-dir <folder>\n       cadre repo set <repo> --platform <name>\n       cadre repo set <repo> [--app-store-app <id>] [--play-package <name>]\nRun cadre help repo set for details.\n"
+	usageRepoSet          = "Usage: cadre repo set <repo> --fly-app <app> [--name <app>] [--fly-config <file>]\n       cadre repo set <repo> --vercel-project <id> --name <app> --vercel-dir <folder>\n       cadre repo set <repo> --vercel-project <id> --vercel-dir <folder>\n       cadre repo set <repo> --platform <name>\n       cadre repo set <repo> [--app-store-app <id>] [--play-package <name>]\nRun cadre help repo set for details.\n"
 	usageRepoUnset        = "Usage: cadre repo unset <repo> --name <app>\n       cadre repo unset <repo> --platform <name> [--name <app>]\nRun cadre help repo unset for details.\n"
 	usageRepoShow         = "Usage: cadre repo show <repo>\nRun cadre help repo show for details.\n"
 	usageDeploy           = "Usage: cadre deploy <repo> [--app <name>|--all] [--yes]\nRun cadre help deploy for details.\n"
@@ -378,7 +378,7 @@ func TestVercelIsDocumentedInStep(t *testing.T) {
 	for name, want := range map[string]string{
 		"team add help": "made in Vercel's dashboard",
 		"repo set help": "cadre repo set shop-api --vercel-project prj_1 --name site --vercel-dir web",
-		"README":        "--vercel-project <id> --name <app> --vercel-dir <folder>",
+		"README":        "--vercel-project <id> [--name <app>] --vercel-dir <folder>",
 	} {
 		if !strings.Contains(strings.Join(strings.Fields(texts[name]), " "), want) {
 			t.Errorf("%s doesn't say %q", name, want)

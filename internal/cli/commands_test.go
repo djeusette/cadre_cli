@@ -3187,11 +3187,44 @@ func TestRepoSetVercelJSON(t *testing.T) {
 	}
 }
 
+func TestRepoSetVercelKeepsTheAppsName(t *testing.T) {
+	var got linkRequest
+	body := `{"repo":"admin-app","platform":"vercel","name":"mosh","settings":{"project":"admin-app","dir":"."},"account":null,"tracked":true}`
+	srv := linkServer(t, 200, body, &got)
+	h := newHarness(t, srv, colette(), nil)
+
+	args := []string{"repo", "set", "admin-app", "--vercel-project", "admin-app", "--vercel-dir", "."}
+	if code := cli.Run(args, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Connected admin-app to the Vercel project admin-app as mosh. It deploys from the repo's root.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q", h.out)
+	}
+	settings, _ := got.body["settings"].(map[string]any)
+	if got.method != "PUT" || got.path != "/api/repositories/admin-app/targets/vercel" ||
+		len(got.body) != 1 || len(settings) != 2 || settings["project"] != "admin-app" || settings["dir"] != "." {
+		t.Errorf("request = %+v", got)
+	}
+}
+
+func TestRepoSetVercelNewAppWithoutName(t *testing.T) {
+	var got linkRequest
+	srv := linkServer(t, 422, `{"errors":[{"path":"name","message":"is required"}]}`, &got)
+	h := newHarness(t, srv, colette(), nil)
+
+	args := []string{"repo", "set", "admin-app", "--vercel-project", "prj_9", "--vercel-dir", "."}
+	if code := cli.Run(args, h.deps); code != 1 {
+		t.Errorf("code = %d", code)
+	}
+	if want := "name: is required\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
 func TestRepoSetVercelUsage(t *testing.T) {
 	var got linkRequest
 	srv := linkServer(t, 200, vercelTargetBody, &got)
 	cases := [][]string{
-		{"repo", "set", "x", "--vercel-project", "prj_1", "--vercel-dir", "apps/linear"},
 		{"repo", "set", "x", "--vercel-project", "prj_1", "--name", "linear"},
 		{"repo", "set", "x", "--vercel-project", "prj_1"},
 		{"repo", "set", "x", "--name", "linear"},
