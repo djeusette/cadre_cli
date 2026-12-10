@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -250,6 +251,7 @@ func TestNoLoginSaysRunCadreLogin(t *testing.T) {
 }
 
 func TestSeveralLoginsAndNothingToPickAskForOrg(t *testing.T) {
+	t.Chdir(t.TempDir())
 	f := newFakeCadre(t, answerMe)
 	h := pickHarness(t, f, withLogins("northwind", "colette", "mosh"), nil)
 
@@ -402,6 +404,7 @@ func TestLegacyLoginAnswerOffBaseIsRefused(t *testing.T) {
 		{"another port", meWithOrganization("colette", "http://colette.cadre.test:4000"), outside("http://colette.cadre.test:4000")},
 		{"a path", meWithOrganization("colette", "http://colette.cadre.test/keys"), outside("http://colette.cadre.test/keys")},
 		{"a query", meWithOrganization("colette", "http://colette.cadre.test?x=1"), outside("http://colette.cadre.test?x=1")},
+		{"a bare question mark", meWithOrganization("colette", "http://colette.cadre.test?"), outside("http://colette.cadre.test?")},
 		{"a fragment", meWithOrganization("colette", "http://colette.cadre.test#x"), outside("http://colette.cadre.test#x")},
 		{"userinfo", meWithOrganization("colette", "http://eve@colette.cadre.test"), outside("http://eve@colette.cadre.test")},
 		{"a slug out of shape", meWithOrganization("co--lette", "http://co--lette.cadre.test"), outside("http://co--lette.cadre.test")},
@@ -541,5 +544,308 @@ func TestA401NamesTheOrganization(t *testing.T) {
 	want := "Your key for northwind is no longer valid. Run cadre login --org northwind, or cadre logout --org northwind to drop it.\n"
 	if h.errb.String() != want {
 		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+// followedBy answers GET /api/repositories?full_name=colette-club/colette-api: the repo for the hosts it names, 401 for
+// the hosts in refused, and no repository for any other host. Any other request is a failure.
+func followedBy(t *testing.T, following, refused []string) func(w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/repositories" || r.URL.Query().Get("full_name") != "colette-club/colette-api" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		switch {
+		case slices.Contains(refused, r.Host):
+			writeJSON(w, 401, `{"error":"unauthorized"}`)
+		case slices.Contains(following, r.Host):
+			writeJSON(w, 200, `{"repositories":[{"name":"colette-api","full_name":"colette-club/colette-api","code_host":"github"}]}`)
+		default:
+			writeJSON(w, 200, `{"repositories":[]}`)
+		}
+	}
+}
+
+// inCloneOfColetteAPI moves the test into a checkout whose origin is git@github.com:colette-club/colette-api.git.
+func inCloneOfColetteAPI(t *testing.T) {
+	t.Helper()
+	_, clone := linkClone(t)
+	mustGit(t, clone, "remote", "set-url", "origin", "git@github.com:colette-club/colette-api.git")
+	t.Chdir(clone)
+}
+
+func TestTheOneOrganizationFollowingTheRepoIsPicked(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/repositories" {
+			followedBy(t, []string{"colette.cadre.test"}, nil)(w, r)
+			return
+		}
+		answerMe(w, r)
+	})
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	if want := "Using colette: it follows colette-club/colette-api.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if want := "Signed in to http://colette.cadre.test as ada@colette.cadre.test.\n"; h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", h.out, want)
+	}
+	for _, host := range []string{"colette.cadre.test", "northwind.cadre.test"} {
+		got := f.to(host)
+		if len(got) == 0 || got[0].path != "/api/repositories" || got[0].auth != "Bearer cadre_"+strings.TrimSuffix(host, ".cadre.test") {
+			t.Errorf("%s got %v, want its own key on /api/repositories first", host, got)
+		}
+	}
+	if got := f.to("northwind.cadre.test"); len(got) != 1 {
+		t.Errorf("northwind got %v, want only the one question", got)
+	}
+}
+
+func TestTwoFollowersStopWithBothNamed(t *testing.T) {
+	tests := []struct {
+		name      string
+		logins    []string
+		following []string
+		want      string
+	}{
+		{"two", []string{"northwind", "colette", "mosh"}, []string{"northwind.cadre.test", "colette.cadre.test"},
+			"colette and northwind both follow colette-club/colette-api. Add --org <slug> to say which organization.\n"},
+		{"three", []string{"northwind", "colette", "mosh"}, []string{"northwind.cadre.test", "colette.cadre.test", "mosh.cadre.test"},
+			"colette, mosh and northwind all follow colette-club/colette-api. Add --org <slug> to say which organization.\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inCloneOfColetteAPI(t)
+			f := newFakeCadre(t, followedBy(t, tt.following, nil))
+			h := pickHarness(t, f, withLogins(tt.logins...), nil)
+
+			if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+				t.Errorf("code = %d, want 1", code)
+			}
+			if h.errb.String() != tt.want || h.out.Len() != 0 {
+				t.Errorf("stderr = %q, stdout = %q, want stderr %q", h.errb, h.out, tt.want)
+			}
+		})
+	}
+}
+
+func TestNoFollowerListsTheLogins(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, followedBy(t, nil, nil))
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "You have logins for colette, northwind. Add --org <slug> to say which organization.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+func TestAnAnswerForAnotherRepoIsNotFollowing(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 200, `{"repositories":[{"name":"other","full_name":"colette-club/other","code_host":"github"}]}`)
+	})
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "You have logins for colette, northwind. Add --org <slug> to say which organization.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+func TestA401WhileAskingStopsTheCommand(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, followedBy(t, []string{"colette.cadre.test"}, []string{"northwind.cadre.test"}))
+	h := pickHarness(t, f, withLogins("colette", "northwind"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	want := "Your key for northwind is no longer valid. Run cadre login --org northwind, or cadre logout --org northwind to drop it.\n"
+	if h.errb.String() != want || h.out.Len() != 0 {
+		t.Errorf("stderr = %q, stdout = %q, want stderr %q", h.errb, h.out, want)
+	}
+}
+
+func TestTheFirst401InSlugOrderIsNamed(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, followedBy(t, nil, []string{"northwind.cadre.test", "colette.cadre.test"}))
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "Your key for colette is no longer valid. Run cadre login --org colette, or cadre logout --org colette to drop it.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+// failingFor sends every request to a server except those to the hosts it names, which fail.
+type failingFor struct {
+	next  http.RoundTripper
+	hosts []string
+}
+
+func (f failingFor) RoundTrip(req *http.Request) (*http.Response, error) {
+	if slices.Contains(f.hosts, req.URL.Host) {
+		return nil, errors.New("connection refused")
+	}
+	return f.next.RoundTrip(req)
+}
+
+func TestAServerThatCannotAnswerStopsTheCommand(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, followedBy(t, []string{"colette.cadre.test"}, nil))
+	h := pickHarness(t, f, withLogins("colette", "northwind"), nil)
+	h.deps.HTTP = &http.Client{Transport: failingFor{next: h.deps.HTTP.Transport, hosts: []string{"northwind.cadre.test"}}}
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	want := "Could not complete the request to http://northwind.cadre.test: Get \"http://northwind.cadre.test/api/repositories?full_name=colette-club%2Fcolette-api\": connection refused\n"
+	if h.errb.String() != want || h.out.Len() != 0 {
+		t.Errorf("stderr = %q, stdout = %q, want stderr %q", h.errb, h.out, want)
+	}
+}
+
+func TestAKeyRefusedBeatsAServerThatCannotAnswer(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, followedBy(t, nil, []string{"northwind.cadre.test"}))
+	h := pickHarness(t, f, withLogins("colette", "northwind"), nil)
+	h.deps.HTTP = &http.Client{Transport: failingFor{next: h.deps.HTTP.Transport, hosts: []string{"colette.cadre.test"}}}
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "Your key for northwind is no longer valid. Run cadre login --org northwind, or cadre logout --org northwind to drop it.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+}
+
+func TestOutsideACheckoutSkipsTheRepoStep(t *testing.T) {
+	t.Chdir(t.TempDir())
+	f := newFakeCadre(t, followedBy(t, []string{"colette.cadre.test"}, nil))
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "You have logins for colette, northwind. Add --org <slug> to say which organization.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := f.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+}
+
+func TestACheckoutWhoseOriginIsNotARepoSkipsTheRepoStep(t *testing.T) {
+	_, clone := linkClone(t)
+	mustGit(t, clone, "remote", "set-url", "origin", "https://example.com/")
+	t.Chdir(clone)
+	f := newFakeCadre(t, followedBy(t, []string{"colette.cadre.test"}, nil))
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if got := f.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+}
+
+func TestGitMissingSkipsTheRepoStep(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	t.Setenv("PATH", t.TempDir())
+	f := newFakeCadre(t, followedBy(t, []string{"colette.cadre.test"}, nil))
+	h := pickHarness(t, f, withLogins("northwind", "colette"), nil)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "You have logins for colette, northwind. Add --org <slug> to say which organization.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if got := f.all(); len(got) != 0 {
+		t.Errorf("requests = %v, want none", got)
+	}
+}
+
+func TestOrgFlagNeverAsksWhichOrganizationFollows(t *testing.T) {
+	inCloneOfColetteAPI(t)
+	f := newFakeCadre(t, answerMe)
+	h := pickHarness(t, f, withLogins("northwind", "colette"), map[string]string{"CADRE_ORG": "northwind"})
+
+	if code := cli.Run([]string{"whoami", "--org", "colette"}, h.deps); code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, h.errb)
+	}
+	for _, v := range f.all() {
+		if v.path == "/api/repositories" {
+			t.Errorf("asked %s which organization follows the repo", v.host)
+		}
+	}
+	if h.errb.Len() != 0 {
+		t.Errorf("stderr = %q, want nothing", h.errb)
+	}
+}
+
+// readOnlyConfigDir makes the folder that holds h's config refuse new files until the test ends.
+func readOnlyConfigDir(t *testing.T, h *harness) {
+	t.Helper()
+	dir := filepath.Dir(h.cfgPath)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+}
+
+func TestALegacyLoginThatCannotBeSavedSaysSo(t *testing.T) {
+	tests := []struct {
+		name   string
+		answer func(w http.ResponseWriter, r *http.Request)
+	}{
+		{"dropped", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 401, `{"error":"x"}`) }},
+		{"migrated", meWithOrganization("colette", "http://colette.cadre.test")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeCadre(t, tt.answer)
+			h := pickHarness(t, f, nil, nil)
+			before := writeConfig(t, h, legacyColette)
+			readOnlyConfigDir(t, h)
+
+			if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+				t.Errorf("code = %d, want 1", code)
+			}
+			if want := "could not save " + h.cfgPath + ": "; !strings.HasPrefix(h.errb.String(), want) {
+				t.Errorf("stderr = %q, want it to start with %q", h.errb, want)
+			}
+			if after := readConfig(t, h); string(after) != string(before) {
+				t.Errorf("file = %s, want it untouched", after)
+			}
+		})
+	}
+}
+
+func TestLegacyLoginAtAnIPAddressHasNoBaseDomain(t *testing.T) {
+	f := newFakeCadre(t, meWithOrganization("colette", "http://colette.0.0.1:4000"))
+	h := pickHarness(t, f, nil, nil)
+	before := writeConfig(t, h, `{"url":"http://127.0.0.1:4000","api_key":"cadre_old","email":"ada@colette.club"}`)
+
+	if code := cli.Run([]string{"whoami"}, h.deps); code != 1 {
+		t.Errorf("code = %d, want 1", code)
+	}
+	if want := "http://127.0.0.1:4000 answered an address outside 127.0.0.1: http://colette.0.0.1:4000. Nothing was saved.\n"; h.errb.String() != want {
+		t.Errorf("stderr = %q, want %q", h.errb, want)
+	}
+	if after := readConfig(t, h); string(after) != string(before) {
+		t.Errorf("file = %s, want it untouched", after)
 	}
 }

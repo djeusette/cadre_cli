@@ -1517,3 +1517,36 @@ func TestAGivenClientFollowsNoRedirectAndIsLeftAsItWas(t *testing.T) {
 		t.Error("the given client was changed")
 	}
 }
+
+func TestRepositoriesByFullName(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/repositories" || r.URL.RawQuery != "full_name=colette-club%2Fcolette-api" || r.Header.Get("Authorization") != "Bearer cadre_secret" {
+			t.Errorf("bad request: %s %s %v", r.Method, r.URL, r.Header)
+		}
+		w.WriteHeader(200)
+		io.WriteString(w, `{"repositories":[{"name":"colette-api","full_name":"colette-club/colette-api","code_host":"github"}]}`)
+	})
+
+	got, err := c.RepositoriesByFullName(context.Background(), "colette-club/colette-api")
+
+	want := []api.RepositoryRef{{Name: "colette-api", FullName: "colette-club/colette-api", CodeHost: "github"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestRepositoriesByFullNameRefusals(t *testing.T) {
+	c := newClient(t, reply(401, `{"error":"unauthorized"}`))
+	if _, err := c.RepositoriesByFullName(context.Background(), "a/b"); !errors.Is(err, api.ErrUnauthorized) {
+		t.Errorf("401: err = %v", err)
+	}
+	c = newClient(t, reply(500, `boom`))
+	var status *api.StatusError
+	if _, err := c.RepositoriesByFullName(context.Background(), "a/b"); !errors.As(err, &status) || status.Status != 500 {
+		t.Errorf("500: err = %v", err)
+	}
+	c = newClient(t, reply(200, `not json`))
+	if _, err := c.RepositoriesByFullName(context.Background(), "a/b"); err == nil {
+		t.Error("a body that is not JSON: err = nil")
+	}
+}

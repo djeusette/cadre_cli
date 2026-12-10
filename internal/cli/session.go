@@ -41,10 +41,21 @@ func runCommand(env Env, asJSON bool, org, name string, args []string, wantArgs 
 	if err != nil {
 		return failPick(env, err)
 	}
-	if from == fromEnv && len(cfg.Logins) > 1 {
-		fmt.Fprintf(env.Stderr, "Using %s (CADRE_ORG).\n", login.Organization)
+	if len(cfg.Logins) > 1 {
+		announce(ctx, env, login, from)
 	}
 	return cmd(ctx, newSession(env, asJSON, cfgPath, cfg, login), args)
+}
+
+// announce says on stderr which login a command uses when --org didn't name it and it isn't the only one.
+func announce(ctx context.Context, env Env, login config.Login, from source) {
+	switch from {
+	case fromEnv:
+		fmt.Fprintf(env.Stderr, "Using %s (CADRE_ORG).\n", login.Organization)
+	case fromRepo:
+		repo, _ := checkoutRepository(ctx)
+		fmt.Fprintf(env.Stderr, "Using %s: it follows %s.\n", login.Organization, repo)
+	}
 }
 
 func loadConfig(env Env) (string, config.Config, error) {
@@ -58,20 +69,24 @@ func loadConfig(env Env) (string, config.Config, error) {
 
 // newSession talks to login's address with login's key, and to no other address.
 func newSession(env Env, asJSON bool, cfgPath string, cfg config.Config, login config.Login) *session {
-	baseURL := strings.TrimRight(login.URL, "/")
 	return &session{
 		env:     env,
 		asJSON:  asJSON,
 		cfgPath: cfgPath,
 		cfg:     cfg,
 		login:   login,
-		baseURL: baseURL,
-		client: &api.Client{
-			BaseURL:   baseURL,
-			APIKey:    login.APIKey,
-			UserAgent: "cadre-cli/" + env.Version,
-			HTTP:      env.HTTP,
-		},
+		baseURL: strings.TrimRight(login.URL, "/"),
+		client:  loginClient(env, login),
+	}
+}
+
+// loginClient talks to login's address with login's key, and to no other address.
+func loginClient(env Env, login config.Login) *api.Client {
+	return &api.Client{
+		BaseURL:   strings.TrimRight(login.URL, "/"),
+		APIKey:    login.APIKey,
+		UserAgent: "cadre-cli/" + env.Version,
+		HTTP:      env.HTTP,
 	}
 }
 
@@ -99,7 +114,7 @@ func (s *session) failAPI(err error) int {
 	var limited *api.RateLimitedError
 	switch {
 	case errors.Is(err, api.ErrUnauthorized):
-		fmt.Fprintf(s.env.Stderr, "Your key for %[1]s is no longer valid. Run cadre login --org %[1]s, or cadre logout --org %[1]s to drop it.\n", s.login.Organization)
+		fmt.Fprintln(s.env.Stderr, keyRefused(s.login.Organization))
 	case errors.As(err, &limited):
 		fmt.Fprintf(s.env.Stderr, "Too many requests to %s from this address. %s\n", s.baseURL, tryAgain(limited.RetryAfter))
 	case errors.As(err, &verr):

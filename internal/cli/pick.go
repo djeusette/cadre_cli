@@ -4,13 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/djeusette/cadre_cli/internal/api"
 	"github.com/djeusette/cadre_cli/internal/config"
+	"github.com/djeusette/cadre_cli/internal/git"
 )
+
+// followersTimeout is how long step 4 waits for the servers' answers.
+const followersTimeout = 15 * time.Second
 
 const msgNotSignedIn = "Not signed in. Run cadre login."
 
@@ -25,7 +33,7 @@ const (
 	fromFlag source = iota + 1 // --org
 	fromEnv                    // CADRE_ORG
 	fromOnly                   // the only login
-	fromRepo                   // the organization that follows the checkout's repo: Task 6 adds the step
+	fromRepo                   // the only organization that follows the checkout's repo
 )
 
 // pickError is why no login was picked: the line the CLI prints, and whether the call itself was wrong (exit 2).
@@ -37,7 +45,8 @@ type pickError struct {
 func (e *pickError) Error() string { return e.line }
 
 // resolve picks the login a command uses, first match wins: a stored single login is migrated first (step 0), then
-// --org (1), CADRE_ORG (2), the only login (3). With none of them it says why (5). An organization named by --org or
+// --org (1), CADRE_ORG (2), the only login (3), the only organization that follows the checkout's repo (4). With none of them it
+// says why (5). An organization named by --org or
 // CADRE_ORG with no login never falls back to another one.
 func resolve(ctx context.Context, env Env, cfg *config.Config, cfgPath, org string) (config.Login, source, error) {
 	named, from, err := namedOrganization(env, org)
@@ -57,7 +66,106 @@ func resolve(ctx context.Context, env Env, cfg *config.Config, cfgPath, org stri
 	if len(cfg.Logins) == 1 {
 		return cfg.Logins[0], fromOnly, nil
 	}
+	return followingTheRepo(ctx, env, cfg)
+}
+
+// followingTheRepo is step 4: with several logins, the one whose organization follows the repo named by the
+// checkout's origin. Outside a checkout, with an origin it can't read, or with no organization following, it falls
+// to step 5. Several following, or a server that can't answer, stop the command.
+func followingTheRepo(ctx context.Context, env Env, cfg *config.Config) (config.Login, source, error) {
+	repo, ok := checkoutRepository(ctx)
+	if !ok {
+		return config.Login{}, 0, noPick(*cfg)
+	}
+	following, err := followers(ctx, env, cfg.Logins, repo)
+	switch {
+	case err != nil:
+		return config.Login{}, 0, err
+	case len(following) == 1:
+		return following[0], fromRepo, nil
+	case len(following) > 1:
+		return config.Login{}, 0, bothFollow(following, repo)
+	}
 	return config.Login{}, 0, noPick(*cfg)
+}
+
+// checkoutRepository is the "owner/name" of the working directory's checkout's origin. Anything that keeps git from
+// saying so, from a folder with no checkout to a missing git, gives false.
+func checkoutRepository(ctx context.Context) (string, bool) {
+	checkout, err := git.Open(ctx)
+	if err != nil {
+		return "", false
+	}
+	repo, err := checkout.Repository(ctx)
+	return repo, err == nil
+}
+
+// followers asks every login's server at once whether its organization follows repo, and returns the logins that do,
+// in slug order. A key refused returns its login's key line, the first in slug order; a server that can't answer
+// returns the first such line in slug order. Neither ever counts as not following.
+func followers(ctx context.Context, env Env, logins []config.Login, repo string) ([]config.Login, error) {
+	ctx, cancel := context.WithTimeout(ctx, followersTimeout)
+	defer cancel()
+
+	ordered := slices.SortedFunc(slices.Values(logins), func(a, b config.Login) int { return strings.Compare(a.Organization, b.Organization) })
+	follows := make([]bool, len(ordered))
+	errs := make([]error, len(ordered))
+	var wg sync.WaitGroup
+	for i, login := range ordered {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refs, err := loginClient(env, login).RepositoriesByFullName(ctx, repo)
+			follows[i] = slices.ContainsFunc(refs, func(ref api.RepositoryRef) bool { return strings.EqualFold(ref.FullName, repo) })
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+
+	if err := firstFailure(ordered, errs); err != nil {
+		return nil, err
+	}
+	var following []config.Login
+	for i, login := range ordered {
+		if follows[i] {
+			following = append(following, login)
+		}
+	}
+	return following, nil
+}
+
+// firstFailure is the key line of the first login, in order, whose key was refused, else the "could not complete" line
+// of the first login whose server failed, else nil.
+func firstFailure(logins []config.Login, errs []error) error {
+	for i, err := range errs {
+		if errors.Is(err, api.ErrUnauthorized) {
+			return &pickError{line: keyRefused(logins[i].Organization)}
+		}
+	}
+	for i, err := range errs {
+		if err != nil {
+			return &pickError{line: fmt.Sprintf("Could not complete the request to %s: %v", strings.TrimRight(logins[i].URL, "/"), err)}
+		}
+	}
+	return nil
+}
+
+func keyRefused(slug string) string {
+	return fmt.Sprintf("Your key for %[1]s is no longer valid. Run cadre login --org %[1]s, or cadre logout --org %[1]s to drop it.", slug)
+}
+
+// bothFollow is step 4's refusal to pick: two or more organizations follow repo.
+func bothFollow(following []config.Login, repo string) error {
+	slugs := make([]string, len(following))
+	for i, login := range following {
+		slugs[i] = login.Organization
+	}
+	last := len(slugs) - 1
+	verb := "both"
+	if last > 1 {
+		verb = "all"
+	}
+	return &pickError{line: fmt.Sprintf("%s and %s %s follow %s. Add --org <slug> to say which organization.", strings.Join(slugs[:last], ", "), slugs[last], verb, repo)}
 }
 
 // namedOrganization is the organization --org names, else CADRE_ORG, else none. A name out of shape is a usage error
@@ -161,8 +269,11 @@ func baseOf(address string) string {
 	return u.Hostname()
 }
 
-// baseDomain is host without its first label, lower-cased; false when host has a single label.
+// baseDomain is host without its first label, lower-cased; false when host has a single label or is an IP address.
 func baseDomain(host string) (string, bool) {
+	if net.ParseIP(host) != nil {
+		return "", false
+	}
 	_, base, ok := strings.Cut(strings.ToLower(host), ".")
 	return base, ok && base != ""
 }
@@ -183,7 +294,7 @@ func acceptedURL(server, slug, raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	clean := u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == "" &&
+	clean := u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
 		(u.Path == "" || u.Path == "/")
 	host := slug + "." + base
 	if !clean || u.Scheme != s.Scheme || u.Port() != s.Port() || strings.ToLower(u.Hostname()) != host {

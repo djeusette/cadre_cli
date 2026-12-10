@@ -654,6 +654,34 @@ func (c *Client) ShowRepository(ctx context.Context, repo string) (Repository, e
 	return shown, c.decode(status, resp, &shown)
 }
 
+// RepositoryRef is a repository an organization follows, as GET /api/repositories lists it.
+type RepositoryRef struct {
+	Name     string `json:"name"`
+	FullName string `json:"full_name"`
+	CodeHost string `json:"code_host"`
+}
+
+// RepositoriesByFullName lists the organization's repositories whose "owner/name" is fullName: one when it follows
+// the repo, none when it doesn't. It returns ErrUnauthorized when the server refuses the key.
+func (c *Client) RepositoriesByFullName(ctx context.Context, fullName string) ([]RepositoryRef, error) {
+	status, body, err := c.do(ctx, http.MethodGet, "/api/repositories?full_name="+url.QueryEscape(fullName), nil)
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case http.StatusOK:
+		var listed struct {
+			Repositories []RepositoryRef `json:"repositories"`
+		}
+		err := c.decode(status, body, &listed)
+		return listed.Repositories, err
+	case http.StatusUnauthorized:
+		return nil, ErrUnauthorized
+	default:
+		return nil, &StatusError{Status: status}
+	}
+}
+
 // Status is what GET /api/status answers: what can deploy now, the names of the apps with nothing to ship or that
 // cadre does not track, and where each active project stands. Raw holds the response body as received.
 type Status struct {
