@@ -408,8 +408,9 @@ and points to the Skills part of cadre's Setup page.`,
 				forms:   []string{"<repo> [--app <name>|--all] [--yes]"},
 				about: `<repo> is the repo's name in Cadre, such as shop-api. Run it anywhere in a
 checkout of that repo. A repo with one app needs no flag. A repo with several
-needs --app <name> for one of them, or --all for every one. --all refuses a
-repo with apps on more than one platform.
+needs --app <name> for one of them, or --all for every one. --app takes the
+app's name, a name it had before it was renamed, or its Fly app or Vercel
+project. --all refuses a repo with apps on more than one platform.
 
 For a Fly app, cadre runs fly deploy at the checkout's top level, with the
 commit as the image label, so Cadre can tie the deploy to it. It refuses unless
@@ -449,7 +450,7 @@ A mobile app deploys nothing: its releases go through the stores. For a repo
 whose apps are all mobile, or with --app naming a mobile app, cadre says so
 and exits 1 before it looks at git. A repo with other apps deploys those.`,
 				flags: []helpRow{
-					{"--app <name>", "Deploy that app alone, by its name in Cadre"},
+					{"--app <name>", "Deploy that app alone, by any name it has"},
 					{"--all", "Deploy every app of the repo"},
 					{"--yes", "Go on without asking about what is listed before the deploy"},
 					{"--json", "Print one JSON object per app deployed, and all else on stderr"},
