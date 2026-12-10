@@ -1550,3 +1550,43 @@ func TestRepositoriesByFullNameRefusals(t *testing.T) {
 		t.Error("a body that is not JSON: err = nil")
 	}
 }
+
+type countingTransport struct {
+	next  http.RoundTripper
+	calls int
+}
+
+func (t *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.calls++
+	return t.next.RoundTrip(r)
+}
+
+func TestAGivenClientKeepsItsTransport(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"email":"ada@example.com"}`)
+	}))
+	t.Cleanup(srv.Close)
+	transport := &countingTransport{next: http.DefaultTransport}
+
+	c := &api.Client{BaseURL: srv.URL, APIKey: "cadre_secret", UserAgent: "cadre-cli/test", HTTP: &http.Client{Transport: transport}}
+	if _, err := c.Me(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if transport.calls != 1 {
+		t.Errorf("the given client's transport carried %d requests, want 1", transport.calls)
+	}
+}
+
+func TestRepositoriesByFullNameReportsAnUnreachableServer(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	c := &api.Client{BaseURL: srv.URL, APIKey: "cadre_secret", UserAgent: "cadre-cli/test"}
+	srv.Close()
+
+	_, err := c.RepositoriesByFullName(context.Background(), "a/b")
+
+	var status *api.StatusError
+	if err == nil || errors.As(err, &status) {
+		t.Errorf("err = %v, want a transport error", err)
+	}
+}
