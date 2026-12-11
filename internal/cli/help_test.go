@@ -731,7 +731,7 @@ func TestReadmeDocumentsLoginsPerOrganization(t *testing.T) {
 	if !strings.Contains(readme, "\ntest -z \"$(gofmt -l .)\" && go vet ./... && go test ./...\n") {
 		t.Errorf("README doesn't give the checks command a line of its own")
 	}
-	if n := strings.Count(readme, "\n"); n > 73 {
-		t.Errorf("README has %d lines, want 73 at most", n)
+	if n := strings.Count(readme, "\n"); n > 72 {
+		t.Errorf("README has %d lines, want 72 at most", n)
 	}
 }
