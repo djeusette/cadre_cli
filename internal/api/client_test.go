@@ -58,7 +58,7 @@ func TestEveryCallMapsTooManyRequests(t *testing.T) {
 			_, err := c.LinkCheckout(ctx, "colette-club/colette-api", "/Users/ada/Code/colette-api")
 			return err
 		},
-		"show repository": func(c *api.Client) error { _, err := c.ShowRepository(ctx, "colette-api"); return err },
+		"show repository": func(c *api.Client) error { _, err := c.ShowRepository(ctx, "colette-api", ""); return err },
 		"set target": func(c *api.Client) error {
 			_, err := c.SetTarget(ctx, "colette-api", "fly", "", map[string]string{"app": "colette-api-prod"}, api.StatusURL{})
 			return err
@@ -577,14 +577,14 @@ const repositoryJSON = `{"name":"colette-api","github_full_name":"colette-club/c
 
 func TestShowRepository(t *testing.T) {
 	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.EscapedPath() != "/api/repositories/colette-api" || r.Header.Get("Authorization") != "Bearer cadre_secret" {
-			t.Errorf("bad request: %s %s %v", r.Method, r.URL.EscapedPath(), r.Header)
+		if r.Method != http.MethodGet || r.URL.EscapedPath() != "/api/repositories/colette-api" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer cadre_secret" {
+			t.Errorf("bad request: %s %s?%s %v", r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header)
 		}
 		w.WriteHeader(200)
 		io.WriteString(w, repositoryJSON)
 	})
 
-	got, err := c.ShowRepository(context.Background(), "colette-api")
+	got, err := c.ShowRepository(context.Background(), "colette-api", "")
 
 	if err != nil || got.Name != "colette-api" || got.GitHubFullName != "colette-club/colette-api" || len(got.Targets) != 2 {
 		t.Fatalf("got %+v, %v", got, err)
@@ -598,18 +598,50 @@ func TestShowRepository(t *testing.T) {
 	if string(got.Raw) != repositoryJSON {
 		t.Errorf("raw = %s", got.Raw)
 	}
+	if got.App != "" {
+		t.Errorf("app = %q, want empty from a server that sends no app", got.App)
+	}
+}
+
+func TestShowRepositoryReadsANullAppAsEmpty(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		io.WriteString(w, `{"name":"colette-api","targets":[],"app":null}`)
+	})
+
+	got, err := c.ShowRepository(context.Background(), "colette-api", "nope")
+
+	if err != nil || got.App != "" {
+		t.Fatalf("got %+v, %v", got, err)
+	}
 }
 
 func TestShowRepositoryEscapesTheName(t *testing.T) {
 	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() != "/api/repositories/a%2Fb" {
-			t.Errorf("path = %s", r.URL.EscapedPath())
+		if r.URL.EscapedPath() != "/api/repositories/a%2Fb" || r.URL.RawQuery != "" {
+			t.Errorf("path = %s?%s", r.URL.EscapedPath(), r.URL.RawQuery)
 		}
 		w.WriteHeader(200)
 		io.WriteString(w, repositoryJSON)
 	})
-	if _, err := c.ShowRepository(context.Background(), "a/b"); err != nil {
+	if _, err := c.ShowRepository(context.Background(), "a/b", ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestShowRepositorySendsTheApp(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() != "/api/repositories/colette-api" || r.URL.RawQuery != "app=a+b%2Fc%26d%2Be" {
+			t.Errorf("request = %s?%s", r.URL.EscapedPath(), r.URL.RawQuery)
+		}
+		w.WriteHeader(200)
+		io.WriteString(w, `{"name":"colette-api","targets":[],"app":"kinfield"}`)
+	})
+
+	got, err := c.ShowRepository(context.Background(), "colette-api", "a b/c&d+e")
+
+	if err != nil || got.App != "kinfield" {
+		t.Fatalf("got %+v, %v", got, err)
 	}
 }
 
@@ -727,7 +759,7 @@ func TestShowRepositoryStatuses(t *testing.T) {
 	}
 	for _, tc := range cases {
 		c := newClient(t, reply(tc.status, tc.body))
-		if _, err := c.ShowRepository(context.Background(), "colette-api"); !tc.check(err) {
+		if _, err := c.ShowRepository(context.Background(), "colette-api", ""); !tc.check(err) {
 			t.Errorf("%d %s: err = %v", tc.status, tc.body, err)
 		}
 	}
@@ -840,7 +872,7 @@ func TestRemoveAccountStatuses(t *testing.T) {
 
 func TestTargetCarriesItsAccount(t *testing.T) {
 	c := newClient(t, reply(200, `{"name":"colette-api","github_full_name":"x/y","targets":[{"platform":"fly","settings":{"app":"a"},"tracked":true,"account":"colette"},{"platform":"render","settings":{},"tracked":false,"account":null}]}`))
-	got, err := c.ShowRepository(context.Background(), "colette-api")
+	got, err := c.ShowRepository(context.Background(), "colette-api", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1143,7 +1175,7 @@ func TestRenameAppStatuses(t *testing.T) {
 
 func TestShowRepositoryReadsAVercelTargetsName(t *testing.T) {
 	c := newClient(t, reply(200, `{"name":"colette-agents","github_full_name":"colette-club/colette-agents","targets":[{"platform":"vercel","name":"linear","settings":{},"tracked":true},{"platform":"fly","name":null,"settings":{},"tracked":true}]}`))
-	got, err := c.ShowRepository(context.Background(), "colette-agents")
+	got, err := c.ShowRepository(context.Background(), "colette-agents", "")
 	if err != nil || len(got.Targets) != 2 || got.Targets[0].Name != "linear" || got.Targets[1].Name != "" {
 		t.Fatalf("got %+v, %v", got, err)
 	}

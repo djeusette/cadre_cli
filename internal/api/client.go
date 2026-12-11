@@ -576,11 +576,14 @@ type checkoutBody struct {
 	Path           string `json:"path"`
 }
 
-// Repository is a repo with its deploy targets. Raw holds the response body as received.
+// Repository is a repo with its deploy targets. App is the Cadre name of the app the server resolved from
+// ShowRepository's app argument; empty when app was empty, when the server names no app, or on an older server.
+// Raw holds the response body as received.
 type Repository struct {
 	Name           string   `json:"name"`
 	GitHubFullName string   `json:"github_full_name"`
 	Targets        []Target `json:"targets"`
+	App            string   `json:"app"`
 	Raw            []byte   `json:"-"`
 }
 
@@ -605,9 +608,7 @@ type Target struct {
 	NotLiveSince  *time.Time `json:"not_live_since"`
 	// Stores are a mobile app's stores, each with the build that is public there; empty on other platforms.
 	Stores []TargetStore `json:"stores"`
-	// FormerNames are the names it had before it was renamed; empty when never, or on an older server.
-	FormerNames []string `json:"former_names"`
-	Raw         []byte   `json:"-"`
+	Raw    []byte        `json:"-"`
 }
 
 // TargetStore is one store a mobile app is sold on. PublicBuild is nil until cadre has seen a build there.
@@ -651,11 +652,15 @@ type RenamedApp struct {
 	Raw         []byte   `json:"-"`
 }
 
-// ShowRepository returns the repo and its deploy targets. It returns ErrRepositoryNotFound or ErrUnauthorized
-// when the server refuses it.
-func (c *Client) ShowRepository(ctx context.Context, repo string) (Repository, error) {
+// ShowRepository returns the repo and its deploy targets, and, when app is not empty, the app that name finds in
+// Repository.App. It returns ErrRepositoryNotFound or ErrUnauthorized when the server refuses it.
+func (c *Client) ShowRepository(ctx context.Context, repo, app string) (Repository, error) {
 	var shown Repository
-	status, resp, err := c.do(ctx, http.MethodGet, repositoryPath(repo, ""), nil)
+	path := repositoryPath(repo, "")
+	if app != "" {
+		path += "?app=" + url.QueryEscape(app)
+	}
+	status, resp, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return shown, err
 	}
