@@ -598,6 +598,22 @@ func TestShowRepository(t *testing.T) {
 	if string(got.Raw) != repositoryJSON {
 		t.Errorf("raw = %s", got.Raw)
 	}
+	if got.App != "" {
+		t.Errorf("app = %q, want empty from a server that sends no app", got.App)
+	}
+}
+
+func TestShowRepositoryReadsANullAppAsEmpty(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		io.WriteString(w, `{"name":"colette-api","targets":[],"app":null}`)
+	})
+
+	got, err := c.ShowRepository(context.Background(), "colette-api", "nope")
+
+	if err != nil || got.App != "" {
+		t.Fatalf("got %+v, %v", got, err)
+	}
 }
 
 func TestShowRepositoryEscapesTheName(t *testing.T) {

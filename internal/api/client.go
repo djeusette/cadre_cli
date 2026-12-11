@@ -576,9 +576,9 @@ type checkoutBody struct {
 	Path           string `json:"path"`
 }
 
-// Repository is a repo with its deploy targets. App is the Cadre name of the app that the name asked for with
-// ShowRepository's app argument finds, empty when none or several do, and when the server is older than that answer.
-// Raw holds the response body as received.
+// Repository is a repo with its deploy targets. App is the Cadre name of the app the server resolved from
+// ShowRepository's app argument; empty when none or several match, or the server is older. Raw holds the response
+// body as received.
 type Repository struct {
 	Name           string   `json:"name"`
 	GitHubFullName string   `json:"github_full_name"`
