@@ -608,9 +608,7 @@ type Target struct {
 	NotLiveSince  *time.Time `json:"not_live_since"`
 	// Stores are a mobile app's stores, each with the build that is public there; empty on other platforms.
 	Stores []TargetStore `json:"stores"`
-	// FormerNames are the names it had before it was renamed; empty when never, or on an older server.
-	FormerNames []string `json:"former_names"`
-	Raw         []byte   `json:"-"`
+	Raw    []byte        `json:"-"`
 }
 
 // TargetStore is one store a mobile app is sold on. PublicBuild is nil until cadre has seen a build there.

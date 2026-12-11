@@ -122,8 +122,8 @@ const (
 // rigApp is one Vercel target the rig's server answers with. An empty team goes out as null, and last is the
 // last_deploy value as JSON.
 type rigApp struct {
-	name, project, projectName, projectID, dir, team, last, statusURL string
-	emptyProjectID                                                    bool // sends "project_id": "" rather than leaving the key out
+	name, project, projectID, dir, team, last, statusURL string
+	emptyProjectID                                       bool // sends "project_id": "" rather than leaving the key out
 }
 
 func (a rigApp) json() string {
@@ -136,9 +136,6 @@ func (a rigApp) json() string {
 		statusURL = jsonString(a.statusURL)
 	}
 	settings := `"project":` + jsonString(a.project) + `,"dir":` + jsonString(a.dir)
-	if a.projectName != "" {
-		settings += `,"project_name":` + jsonString(a.projectName)
-	}
 	if a.projectID != "" || a.emptyProjectID {
 		settings += `,"project_id":` + jsonString(a.projectID)
 	}
@@ -1084,7 +1081,7 @@ func TestVercelDeployOneAppOfSeveral(t *testing.T) {
 // --app takes the project's name as well as the app's: next-deploy is still asked by the app's name.
 func TestVercelDeployFindsAnAppByItsProjectName(t *testing.T) {
 	r := newVercelRig(t)
-	r.app("web").projectName = "web-site"
+	r.resolves = map[string]string{"web-site": "web"}
 	r.app("admin").last = lastDeploy(r.pushedElsewhere("production"))
 	t.Setenv("FAKE_VERCEL_APPS", "1")
 	web := r.folder("apps/web")

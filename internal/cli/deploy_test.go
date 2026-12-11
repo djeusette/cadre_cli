@@ -122,7 +122,9 @@ type deployRig struct {
 	repoGone bool
 	next     func(http.ResponseWriter) // answers next-deploy instead of the items, when set
 
-	nextQueries []string // the query of each next-deploy request, in order
+	resolves    map[string]string // typed name → the Cadre name the server answers for it; a name not in it gets no "app", as from an older server
+	showQueries []string          // the query of each repository read, in order
+	nextQueries []string          // the query of each next-deploy request, in order
 }
 
 func newDeployRig(t *testing.T) *deployRig {
@@ -211,8 +213,16 @@ func (r *deployRig) startServer() {
 		case req.URL.Path == "/api/repositories/colette-api" && r.repoGone:
 			writeJSON(w, 404, `{"error":"repository_not_found"}`)
 		case req.URL.Path == "/api/repositories/colette-api":
+			r.showQueries = append(r.showQueries, req.URL.RawQuery)
 			name, _ := json.Marshal(r.name)
-			writeJSON(w, 200, `{"name":`+string(name)+`,"github_full_name":"`+r.fullName+`","targets":[`+r.targets+`]}`)
+			app := ""
+			if typed := req.URL.Query().Get("app"); typed != "" {
+				if found, ok := r.resolves[typed]; ok {
+					answer, _ := json.Marshal(found)
+					app = `,"app":` + string(answer)
+				}
+			}
+			writeJSON(w, 200, `{"name":`+string(name)+`,"github_full_name":"`+r.fullName+`","targets":[`+r.targets+`]`+app+`}`)
 		case req.URL.Path == "/api/repositories/"+r.name+"/next-deploy":
 			r.nextQueries = append(r.nextQueries, req.URL.RawQuery)
 			r.answerNextDeploy(w)
@@ -1398,7 +1408,7 @@ func TestDeployRefusesAnAppTheRepoDoesntHave(t *testing.T) {
 func TestDeployFindsAnAppByAFormerName(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
-	r.targets = strings.Replace(r.targets, `"name":"kinfield",`, `"name":"kinfield","former_names":["linear"],`, 1)
+	r.resolves = map[string]string{"linear": "kinfield"}
 	sha := r.head()
 
 	code := r.deploy("--app", "linear")
@@ -1421,6 +1431,7 @@ func TestDeployFindsAnAppByAFormerName(t *testing.T) {
 func TestDeployFindsAnAppByItsFlyApp(t *testing.T) {
 	r := newDeployRig(t)
 	r.targets = `{"platform":"fly","name":"api","settings":{"app":"colette-api-prod"},"tracked":true}`
+	r.resolves = map[string]string{"colette-api-prod": "api"}
 	sha := r.head()
 
 	code := r.deploy("--app", "colette-api-prod")
@@ -1436,23 +1447,77 @@ func TestDeployFindsAnAppByItsFlyApp(t *testing.T) {
 	}
 }
 
-// A name two apps answer to names neither.
-func TestDeployRefusesANameTwoAppsAnswerTo(t *testing.T) {
+// The CLI matches no name itself: the app the server finds is the one it deploys.
+func TestDeployTakesTheAppTheServerFinds(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
-	r.targets = strings.ReplaceAll(r.targets, `"tracked":true`, `"former_names":["old"],"tracked":true`)
+	r.resolves = map[string]string{"anything": "kinfield-family"}
+	sha := r.head()
 
-	r.assertRefused(r.deploy("--app", "old"), "colette-api has no app old. Its apps: kinfield, kinfield-family.\n")
+	code := r.deploy("--app", "anything")
+
+	if code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+	}
+	if want := []string{"deploy --app kinfield-family --config fly.family.toml --image-label " + sha}; !slices.Equal(r.flyDeploys(), want) {
+		t.Errorf("fly deployed %q, want %q", r.flyDeploys(), want)
+	}
+	if want := []string{"app=kinfield-family"}; !slices.Equal(r.nextQueries, want) {
+		t.Errorf("next-deploy queries = %q, want %q", r.nextQueries, want)
+	}
 }
 
-// The tie stands even when a third app has the name as its Fly app: the next level is not tried.
-func TestDeployRefusesANameTwoAppsAnswerToEvenWhenAnotherAppIsOnIt(t *testing.T) {
+// An older server sends no "app", and the Cadre name still finds the app.
+func TestDeployByCadreNameOnAnOlderServer(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
-	r.targets = strings.ReplaceAll(r.targets, `"tracked":true`, `"former_names":["old"],"tracked":true`) +
-		`,{"platform":"fly","name":"third","settings":{"app":"old"},"tracked":true}`
+	sha := r.head()
 
-	r.assertRefused(r.deploy("--app", "old"), "colette-api has no app old. Its apps: kinfield, kinfield-family, third.\n")
+	code := r.deploy("--app", "kinfield")
+
+	if code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+	}
+	if want := []string{"deploy --app kinfield --config fly.toml --image-label " + sha}; !slices.Equal(r.flyDeploys(), want) {
+		t.Errorf("fly deployed %q, want %q", r.flyDeploys(), want)
+	}
+}
+
+// An older server cannot find an app by a former name, so the name finds none.
+func TestDeployRefusesAFormerNameOnAnOlderServer(t *testing.T) {
+	r := newDeployRig(t)
+	r.twoFlyApps()
+	r.targets = strings.Replace(r.targets, `"name":"kinfield",`, `"name":"kinfield","former_names":["linear"],`, 1)
+
+	r.assertRefused(r.deploy("--app", "linear"), "colette-api has no app linear. Its apps: kinfield, kinfield-family.\n")
+}
+
+// Without --app the repository is read with no app to find.
+func TestDeployAllSendsNoApp(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		fly2 bool
+	}{
+		{"no flag", nil, false},
+		{"--all", []string{"--all"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDeployRig(t)
+			if tc.fly2 {
+				r.twoFlyApps()
+			}
+
+			code := r.deploy(tc.args...)
+
+			if code != 0 {
+				t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+			}
+			if want := []string{""}; !slices.Equal(r.showQueries, want) {
+				t.Errorf("repository queries = %q, want %q", r.showQueries, want)
+			}
+		})
+	}
 }
 
 func TestDeployAllDeploysEachInTurn(t *testing.T) {
@@ -2124,7 +2189,8 @@ func TestDeployAppNamingAMobileApp(t *testing.T) {
 // A mobile app is found by a former name too, and still goes through the stores.
 func TestDeployAppNamingAMobileAppByAFormerName(t *testing.T) {
 	r := newDeployRig(t)
-	r.targets = flyTarget + "," + strings.Replace(mobileTarget, `"name":"club-mobile",`, `"name":"club-mobile","former_names":["club-app"],`, 1)
+	r.targets = flyTarget + "," + mobileTarget
+	r.resolves = map[string]string{"club-app": "club-mobile"}
 	r.write(r.clone, "dirty.txt", "dirty")
 
 	code := r.deploy("--app", "club-app")
