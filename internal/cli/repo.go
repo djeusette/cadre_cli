@@ -12,9 +12,10 @@ import (
 )
 
 // runRepo dispatches `repo set <repo> (--fly-app <app> [--name <app>] [--fly-config <file>]
-// [--status-url <url>|--no-status-url]|--vercel-project <id> --name <app> --vercel-dir <folder>
+// [--status-url <url>|--no-status-url]|--vercel-project <id> [--name <app>] --vercel-dir <folder>
 // [--status-url <url>|--no-status-url]|--platform <name>|[--app-store-app <id>] [--play-package <name>] [--name <app>])`,
-// `repo unset <repo> (--name <app>|--platform <name> [--name <app>])` and `repo show <repo>`.
+// `repo unset <repo> (--name <app>|--platform <name> [--name <app>])`, `repo rename <repo> <app> <new-name>` and
+// `repo show <repo>`.
 func runRepo(env Env, asJSON bool, org string, args []string) int {
 	if len(args) == 0 {
 		return showHelp(env, []string{"repo"})
@@ -37,6 +38,10 @@ func runRepo(env Env, asJSON bool, org string, args []string) int {
 				return unsetApp(ctx, s, a[0], name)
 			}
 			return unsetTarget(ctx, s, a[0], platform, name)
+		})
+	case "rename":
+		return runCommand(env, asJSON, org, "repo rename", rest, 3, func(ctx context.Context, s *session, a []string) int {
+			return renameApp(ctx, s, a[0], a[1], a[2])
 		})
 	case "show":
 		return runCommand(env, asJSON, org, "repo show", rest, 1, func(ctx context.Context, s *session, a []string) int {
@@ -87,7 +92,7 @@ func takeRepoSetFlags(args []string) (repoSetFlags, []string, bool) {
 		(f.statusURL == "" || !f.noStatusURL) &&
 		(f.vercelProject != "" || f.vercelDir == "") &&
 		(f.vercelProject != "" || f.flyApp != "" || f.mobileForm() != "" || f.name == "") &&
-		(f.vercelProject == "" || (f.name != "" && f.vercelDir != "" && f.flyConfig == ""))
+		(f.vercelProject == "" || f.vercelDir != "")
 	return f, args, valid
 }
 
@@ -308,6 +313,27 @@ func unsetApp(ctx context.Context, s *session, repo, name string) int {
 		return s.repoFailure(err, repo, "")
 	}
 	return s.reportRemoved(removed, name)
+}
+
+// renameApp gives the repo's app a new name; the old one becomes a former name that still finds it.
+func renameApp(ctx context.Context, s *session, repo, app, name string) int {
+	renamed, err := s.client.RenameApp(ctx, repo, app, name)
+	switch {
+	case errors.Is(err, api.ErrTargetNotFound):
+		fmt.Fprintf(s.env.Stderr, "%s has no app %s. Run cadre repo show %s.\n", repo, app, repo)
+		return 1
+	case err != nil:
+		return s.repoFailure(err, repo, "")
+	case s.asJSON:
+		fmt.Fprint(s.env.Stdout, string(renamed.Raw))
+		return 0
+	}
+	fmt.Fprintf(s.env.Stdout, "Renamed %s's %s app to %s.", oneLine(renamed.Repo), displayName(renamed.Platform), oneLine(renamed.Name))
+	if len(renamed.FormerNames) > 0 {
+		fmt.Fprintf(s.env.Stdout, " Its former names still find it: %s.", joinNames(renamed.FormerNames))
+	}
+	fmt.Fprintln(s.env.Stdout)
+	return 0
 }
 
 // reportRemoved prints what an unset removed: the server's answer with --json, else a line naming the app if given.

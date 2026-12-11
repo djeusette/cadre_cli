@@ -605,7 +605,9 @@ type Target struct {
 	NotLiveSince  *time.Time `json:"not_live_since"`
 	// Stores are a mobile app's stores, each with the build that is public there; empty on other platforms.
 	Stores []TargetStore `json:"stores"`
-	Raw    []byte        `json:"-"`
+	// FormerNames are the names it had before it was renamed; empty when never, or on an older server.
+	FormerNames []string `json:"former_names"`
+	Raw         []byte   `json:"-"`
 }
 
 // TargetStore is one store a mobile app is sold on. PublicBuild is nil until cadre has seen a build there.
@@ -637,6 +639,16 @@ type Unset struct {
 	Repo     string `json:"repo"`
 	Platform string `json:"platform"`
 	Raw      []byte `json:"-"`
+}
+
+// RenamedApp is an app after its rename: its new Name and the FormerNames that still find it. Raw holds the response
+// body as received.
+type RenamedApp struct {
+	Repo        string   `json:"repo"`
+	Platform    string   `json:"platform"`
+	Name        string   `json:"name"`
+	FormerNames []string `json:"former_names"`
+	Raw         []byte   `json:"-"`
 }
 
 // ShowRepository returns the repo and its deploy targets. It returns ErrRepositoryNotFound or ErrUnauthorized
@@ -969,6 +981,26 @@ func (c *Client) UnsetApp(ctx context.Context, repo, name string) (Unset, error)
 	}
 	removed.Raw = resp
 	return removed, c.decode(status, resp, &removed)
+}
+
+// RenameApp gives the repo's app the new name, keeping its deploys; app is its name, a former name or its platform
+// name. It returns ErrRepositoryNotFound, ErrTargetNotFound, a *ValidationError or ErrUnauthorized when the server
+// refuses it.
+func (c *Client) RenameApp(ctx context.Context, repo, app, name string) (RenamedApp, error) {
+	var renamed RenamedApp
+	payload, err := json.Marshal(map[string]string{"name": name})
+	if err != nil {
+		return renamed, err
+	}
+	status, resp, err := c.do(ctx, http.MethodPut, repositoryPath(repo, "/apps/"+url.PathEscape(app)+"/name"), payload)
+	if err != nil {
+		return renamed, err
+	}
+	if status != http.StatusOK {
+		return renamed, repositoryStatusError(status, resp)
+	}
+	renamed.Raw = resp
+	return renamed, c.decode(status, resp, &renamed)
 }
 
 // Account is a platform account added with its token; Apps is how many apps the token reads. The token is never

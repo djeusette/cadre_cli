@@ -220,6 +220,7 @@ hand changes with it.`,
 				forms: []string{
 					"<repo> --fly-app <app> [--name <app>] [--fly-config <file>]",
 					"<repo> --vercel-project <id> --name <app> --vercel-dir <folder>",
+					"<repo> --vercel-project <id> --vercel-dir <folder>",
 					"<repo> --platform <name>",
 					"<repo> [--app-store-app <id>] [--play-package <name>]",
 				},
@@ -235,8 +236,10 @@ another. Set a name again to change that app; --fly-app with another name adds
 an app, and says so.
 
 A repo can have several Vercel apps, one per --name. Give each its project id
-and the folder it builds from, and set it again to change it. Vercel projects
-are found through the teams connected with cadre vercel team add.
+and the folder it builds from, and set it again to change it. A new app needs
+--name; left out, the app that already has that project keeps its name.
+Vercel projects are found through the teams connected with cadre vercel
+team add.
 
 With neither --status-url nor --no-status-url, an app takes its platform's
 default: a Vercel project's production domain when it answers, and none on Fly,
@@ -255,7 +258,8 @@ key add and cadre google-play account add. repo show lists each store's build.
 					{"--status-url <url>", "An https URL cadre checks to tell if the app is live"},
 					{"--no-status-url", "Set no status URL, not the platform's default"},
 					{"--vercel-project <id>", "Connect the repo to a Vercel project cadre tracks"},
-					{"--name <app>", "The app's name: required on Vercel, else the Fly app's"},
+					{"--name <app>", "The app's name; on Fly, the Fly app's if left out"},
+					{"", "A new Vercel app needs one"},
 					{"--vercel-dir <folder>", "The folder the app deploys from. Vercel only"},
 					{"--app-store-app <id>", "Connect a mobile app to its App Store app"},
 					{"--play-package <name>", "Connect a mobile app to its Google Play package"},
@@ -269,6 +273,7 @@ key add and cadre google-play account add. repo show lists each store's build.
 					"cadre repo set shop-api --fly-app shop-api --status-url https://app.test/up",
 					"cadre repo set shop-api --fly-app shop-api --no-status-url",
 					"cadre repo set shop-api --vercel-project prj_1 --name site --vercel-dir web",
+					"cadre repo set admin-app --vercel-project admin-app --vercel-dir .",
 					"cadre repo set club-app --app-store-app 6443635924",
 					"cadre repo set club-app --play-package club.colette.club --name club",
 					"cadre repo set shop-site --platform render",
@@ -293,6 +298,16 @@ the repo's target there, when the repo has one app on it.`,
 					"cadre repo unset shop-api --platform vercel --name site",
 					"cadre repo unset shop-api --name worker",
 				},
+			},
+			{
+				name:    "repo rename",
+				summary: "Rename a repo's app in Cadre",
+				forms:   []string{"<repo> <app> <new-name>"},
+				about: `The app keeps its deploys, PRs and steps. Its old name becomes a former name
+that Cadre: lines and --app still find. <app> may be the app's name, a former
+name or its Fly app or Vercel project. Nothing is renamed on Fly or Vercel.`,
+				flags:    []helpRow{jsonFlag},
+				examples: []string{"cadre repo rename admin-app mosh admin"},
 			},
 			{
 				name:    "repo show",
@@ -408,8 +423,9 @@ and points to the Skills part of cadre's Setup page.`,
 				forms:   []string{"<repo> [--app <name>|--all] [--yes]"},
 				about: `<repo> is the repo's name in Cadre, such as shop-api. Run it anywhere in a
 checkout of that repo. A repo with one app needs no flag. A repo with several
-needs --app <name> for one of them, or --all for every one. --all refuses a
-repo with apps on more than one platform.
+needs --app <name> for one of them, or --all for every one. --app takes the
+app's name, a name it had before it was renamed, or its Fly app or Vercel
+project. --all refuses a repo with apps on more than one platform.
 
 For a Fly app, cadre runs fly deploy at the checkout's top level, with the
 commit as the image label, so Cadre can tie the deploy to it. It refuses unless
@@ -449,7 +465,8 @@ A mobile app deploys nothing: its releases go through the stores. For a repo
 whose apps are all mobile, or with --app naming a mobile app, cadre says so
 and exits 1 before it looks at git. A repo with other apps deploys those.`,
 				flags: []helpRow{
-					{"--app <name>", "Deploy that app alone, by its name in Cadre"},
+					{"--app <name>", "Deploy that app alone, by its name, a former name,"},
+					{"", "or its Fly app or Vercel project"},
 					{"--all", "Deploy every app of the repo"},
 					{"--yes", "Go on without asking about what is listed before the deploy"},
 					{"--json", "Print one JSON object per app deployed, and all else on stderr"},

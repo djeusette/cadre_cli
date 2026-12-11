@@ -1394,6 +1394,67 @@ func TestDeployRefusesAnAppTheRepoDoesntHave(t *testing.T) {
 	r.assertRefused(r.deploy("--app", "linear"), "colette-api has no app linear. Its apps: kinfield, kinfield-family.\n")
 }
 
+// --app takes a name the app had before it was renamed, and the deploy goes by its Cadre name from then on.
+func TestDeployFindsAnAppByAFormerName(t *testing.T) {
+	r := newDeployRig(t)
+	r.twoFlyApps()
+	r.targets = strings.Replace(r.targets, `"name":"kinfield",`, `"name":"kinfield","former_names":["linear"],`, 1)
+	sha := r.head()
+
+	code := r.deploy("--app", "linear")
+
+	if code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+	}
+	if want := []string{"deploy --app kinfield --config fly.toml --image-label " + sha}; !slices.Equal(r.flyDeploys(), want) {
+		t.Errorf("fly deployed %q, want %q", r.flyDeploys(), want)
+	}
+	if want := "fly output\n" + deployedTo(sha, "kinfield"); r.h.out.String() != want {
+		t.Errorf("stdout = %q, want %q", r.h.out, want)
+	}
+	if want := []string{"app=kinfield"}; !slices.Equal(r.nextQueries, want) {
+		t.Errorf("next-deploy queries = %q, want %q", r.nextQueries, want)
+	}
+}
+
+// --app takes the Fly app's name too, and next-deploy is asked by the app's name in Cadre.
+func TestDeployFindsAnAppByItsFlyApp(t *testing.T) {
+	r := newDeployRig(t)
+	r.targets = `{"platform":"fly","name":"api","settings":{"app":"colette-api-prod"},"tracked":true}`
+	sha := r.head()
+
+	code := r.deploy("--app", "colette-api-prod")
+
+	if code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+	}
+	if _, args, _ := r.flyRan(); args != "deploy --app colette-api-prod --config fly.toml --image-label "+sha {
+		t.Errorf("fly ran with %q", args)
+	}
+	if want := []string{"app=api"}; !slices.Equal(r.nextQueries, want) {
+		t.Errorf("next-deploy queries = %q, want %q", r.nextQueries, want)
+	}
+}
+
+// A name two apps answer to names neither.
+func TestDeployRefusesANameTwoAppsAnswerTo(t *testing.T) {
+	r := newDeployRig(t)
+	r.twoFlyApps()
+	r.targets = strings.ReplaceAll(r.targets, `"tracked":true`, `"former_names":["old"],"tracked":true`)
+
+	r.assertRefused(r.deploy("--app", "old"), "colette-api has no app old. Its apps: kinfield, kinfield-family.\n")
+}
+
+// The tie stands even when a third app has the name as its Fly app: the next level is not tried.
+func TestDeployRefusesANameTwoAppsAnswerToEvenWhenAnotherAppIsOnIt(t *testing.T) {
+	r := newDeployRig(t)
+	r.twoFlyApps()
+	r.targets = strings.ReplaceAll(r.targets, `"tracked":true`, `"former_names":["old"],"tracked":true`) +
+		`,{"platform":"fly","name":"third","settings":{"app":"old"},"tracked":true}`
+
+	r.assertRefused(r.deploy("--app", "old"), "colette-api has no app old. Its apps: kinfield, kinfield-family, third.\n")
+}
+
 func TestDeployAllDeploysEachInTurn(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
@@ -2056,6 +2117,17 @@ func TestDeployAppNamingAMobileApp(t *testing.T) {
 	r.write(r.clone, "dirty.txt", "dirty")
 
 	code := r.deploy("--app", "club-mobile")
+
+	r.assertRefused(code, refusedMobileStore)
+}
+
+// A mobile app is found by a former name too, and still goes through the stores.
+func TestDeployAppNamingAMobileAppByAFormerName(t *testing.T) {
+	r := newDeployRig(t)
+	r.targets = flyTarget + "," + strings.Replace(mobileTarget, `"name":"club-mobile",`, `"name":"club-mobile","former_names":["club-app"],`, 1)
+	r.write(r.clone, "dirty.txt", "dirty")
+
+	code := r.deploy("--app", "club-app")
 
 	r.assertRefused(code, refusedMobileStore)
 }

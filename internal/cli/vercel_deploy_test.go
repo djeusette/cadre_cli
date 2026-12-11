@@ -122,8 +122,8 @@ const (
 // rigApp is one Vercel target the rig's server answers with. An empty team goes out as null, and last is the
 // last_deploy value as JSON.
 type rigApp struct {
-	name, project, projectID, dir, team, last, statusURL string
-	emptyProjectID                                       bool // sends "project_id": "" rather than leaving the key out
+	name, project, projectName, projectID, dir, team, last, statusURL string
+	emptyProjectID                                                    bool // sends "project_id": "" rather than leaving the key out
 }
 
 func (a rigApp) json() string {
@@ -136,6 +136,9 @@ func (a rigApp) json() string {
 		statusURL = jsonString(a.statusURL)
 	}
 	settings := `"project":` + jsonString(a.project) + `,"dir":` + jsonString(a.dir)
+	if a.projectName != "" {
+		settings += `,"project_name":` + jsonString(a.projectName)
+	}
 	if a.projectID != "" || a.emptyProjectID {
 		settings += `,"project_id":` + jsonString(a.projectID)
 	}
@@ -1075,6 +1078,27 @@ func TestVercelDeployOneAppOfSeveral(t *testing.T) {
 	}
 	if r.h.out.String() != vercelDeployedOutput(sha, "web") {
 		t.Errorf("stdout = %q, want %q", r.h.out, vercelDeployedOutput(sha, "web"))
+	}
+}
+
+// --app takes the project's name as well as the app's: next-deploy is still asked by the app's name.
+func TestVercelDeployFindsAnAppByItsProjectName(t *testing.T) {
+	r := newVercelRig(t)
+	r.app("web").projectName = "web-site"
+	r.app("admin").last = lastDeploy(r.pushedElsewhere("production"))
+	t.Setenv("FAKE_VERCEL_APPS", "1")
+	web := r.folder("apps/web")
+
+	code := r.deploy("--app", "web-site")
+
+	if code != 0 {
+		t.Fatalf("code = %d, stderr %q", code, r.h.errb)
+	}
+	if want := []string{buildCall(web, "prj_web", "colette-club"), web + " built", promoteCall(web, "web", "colette-club")}; !slices.Equal(r.calls(), want) {
+		t.Errorf("calls = %q, want %q", r.calls(), want)
+	}
+	if want := []string{"app=web"}; !slices.Equal(r.nextQueries, want) {
+		t.Errorf("next-deploy queries = %q, want %q", r.nextQueries, want)
 	}
 }
 

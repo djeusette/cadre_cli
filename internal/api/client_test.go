@@ -1095,6 +1095,52 @@ func TestUnsetAppStatuses(t *testing.T) {
 	}
 }
 
+func TestRenameAppPutsTheNewName(t *testing.T) {
+	var body string
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		if r.Method != http.MethodPut || r.URL.EscapedPath() != "/api/repositories/colette%20api/apps/linear%20app/name" {
+			t.Errorf("bad request: %s %s", r.Method, r.URL.EscapedPath())
+		}
+		w.WriteHeader(200)
+		io.WriteString(w, `{"repo":"colette-api","platform":"fly","name":"kinfield","former_names":["linear"]}`)
+	})
+	got, err := c.RenameApp(context.Background(), "colette api", "linear app", "kinfield")
+	if err != nil || got.Repo != "colette-api" || got.Platform != "fly" || got.Name != "kinfield" || len(got.FormerNames) != 1 || got.FormerNames[0] != "linear" {
+		t.Errorf("got %+v, err %v", got, err)
+	}
+	if body != `{"name":"kinfield"}` {
+		t.Errorf("body = %s", body)
+	}
+	if string(got.Raw) != `{"repo":"colette-api","platform":"fly","name":"kinfield","former_names":["linear"]}` {
+		t.Errorf("raw = %s", got.Raw)
+	}
+}
+
+func TestRenameAppStatuses(t *testing.T) {
+	c := newClient(t, reply(422, `{"errors":[{"path":"name","message":"is taken"}]}`))
+	_, err := c.RenameApp(context.Background(), "kinfield", "linear", "kinfield-family")
+	var verr *api.ValidationError
+	if !errors.As(err, &verr) || len(verr.Errors) != 1 || verr.Errors[0].Path != "name" || verr.Errors[0].Message != "is taken" {
+		t.Errorf("err = %v", err)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{404, `{"error":"target_not_found"}`, api.ErrTargetNotFound},
+		{404, `{"error":"repository_not_found"}`, api.ErrRepositoryNotFound},
+		{401, `{"error":"unauthorized"}`, api.ErrUnauthorized},
+	} {
+		c = newClient(t, reply(tc.status, tc.body))
+		if _, err := c.RenameApp(context.Background(), "kinfield", "linear", "x"); !errors.Is(err, tc.want) {
+			t.Errorf("%d %s: err = %v", tc.status, tc.body, err)
+		}
+	}
+}
+
 func TestShowRepositoryReadsAVercelTargetsName(t *testing.T) {
 	c := newClient(t, reply(200, `{"name":"colette-agents","github_full_name":"colette-club/colette-agents","targets":[{"platform":"vercel","name":"linear","settings":{},"tracked":true},{"platform":"fly","name":null,"settings":{},"tracked":true}]}`))
 	got, err := c.ShowRepository(context.Background(), "colette-agents")
@@ -1588,5 +1634,34 @@ func TestRepositoriesByFullNameReportsAnUnreachableServer(t *testing.T) {
 	var status *api.StatusError
 	if err == nil || errors.As(err, &status) {
 		t.Errorf("err = %v, want a transport error", err)
+	}
+}
+
+func TestRenameAppReportsAnUnreachableServer(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	c := &api.Client{BaseURL: srv.URL, APIKey: "cadre_secret", UserAgent: "cadre-cli/test"}
+	srv.Close()
+
+	_, err := c.RenameApp(context.Background(), "kinfield", "linear", "kinfield-family")
+
+	var status *api.StatusError
+	if err == nil || errors.As(err, &status) {
+		t.Errorf("err = %v, want a transport error", err)
+	}
+}
+
+func TestRenameAppEscapesTheAppsName(t *testing.T) {
+	var path string
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		w.WriteHeader(200)
+		io.WriteString(w, `{"repo":"kinfield","platform":"fly","name":"x","former_names":[]}`)
+	})
+
+	if _, err := c.RenameApp(context.Background(), "kinfield", "a/b", "x"); err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if want := "/api/repositories/kinfield/apps/a%2Fb/name"; path != want {
+		t.Errorf("path = %s, want %s", path, want)
 	}
 }
