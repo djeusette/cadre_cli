@@ -211,7 +211,7 @@ func statusKeptLine(t api.Target) string {
 // trigger it, but it counts and lists every app of the repo. The set already happened, so a failed read of the repo
 // says nothing rather than failing it.
 func (s *session) sayFurtherApp(ctx context.Context, repo string) {
-	shown, err := s.client.ShowRepository(ctx, repo)
+	shown, err := s.client.ShowRepository(ctx, repo, "")
 	if err != nil {
 		return
 	}
@@ -350,7 +350,7 @@ func (s *session) reportRemoved(removed api.Unset, name string) int {
 }
 
 func showRepository(ctx context.Context, s *session, repo string) int {
-	shown, err := s.client.ShowRepository(ctx, repo)
+	shown, err := s.client.ShowRepository(ctx, repo, "")
 	if err != nil {
 		return s.repoFailure(err, repo, "")
 	}

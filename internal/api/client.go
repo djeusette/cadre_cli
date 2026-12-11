@@ -576,11 +576,14 @@ type checkoutBody struct {
 	Path           string `json:"path"`
 }
 
-// Repository is a repo with its deploy targets. Raw holds the response body as received.
+// Repository is a repo with its deploy targets. App is the Cadre name of the app that the name asked for with
+// ShowRepository's app argument finds, empty when none or several do, and when the server is older than that answer.
+// Raw holds the response body as received.
 type Repository struct {
 	Name           string   `json:"name"`
 	GitHubFullName string   `json:"github_full_name"`
 	Targets        []Target `json:"targets"`
+	App            string   `json:"app"`
 	Raw            []byte   `json:"-"`
 }
 
@@ -651,11 +654,15 @@ type RenamedApp struct {
 	Raw         []byte   `json:"-"`
 }
 
-// ShowRepository returns the repo and its deploy targets. It returns ErrRepositoryNotFound or ErrUnauthorized
-// when the server refuses it.
-func (c *Client) ShowRepository(ctx context.Context, repo string) (Repository, error) {
+// ShowRepository returns the repo and its deploy targets, and, when app is not empty, the app that name finds in
+// Repository.App. It returns ErrRepositoryNotFound or ErrUnauthorized when the server refuses it.
+func (c *Client) ShowRepository(ctx context.Context, repo, app string) (Repository, error) {
 	var shown Repository
-	status, resp, err := c.do(ctx, http.MethodGet, repositoryPath(repo, ""), nil)
+	path := repositoryPath(repo, "")
+	if app != "" {
+		path += "?app=" + url.QueryEscape(app)
+	}
+	status, resp, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return shown, err
 	}
