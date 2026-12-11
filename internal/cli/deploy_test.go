@@ -1404,7 +1404,8 @@ func TestDeployRefusesAnAppTheRepoDoesntHave(t *testing.T) {
 	r.assertRefused(r.deploy("--app", "linear"), "colette-api has no app linear. Its apps: kinfield, kinfield-family.\n")
 }
 
-// --app takes a name the app had before it was renamed, and the deploy goes by its Cadre name from then on.
+// --app takes a name the app had before it was renamed, and the deploy goes by its Cadre name from then on. The CLI
+// matches no name itself: the app the server finds is the one it deploys.
 func TestDeployFindsAnAppByAFormerName(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
@@ -1443,26 +1444,6 @@ func TestDeployFindsAnAppByItsFlyApp(t *testing.T) {
 		t.Errorf("fly ran with %q", args)
 	}
 	if want := []string{"app=api"}; !slices.Equal(r.nextQueries, want) {
-		t.Errorf("next-deploy queries = %q, want %q", r.nextQueries, want)
-	}
-}
-
-// The CLI matches no name itself: the app the server finds is the one it deploys.
-func TestDeployTakesTheAppTheServerFinds(t *testing.T) {
-	r := newDeployRig(t)
-	r.twoFlyApps()
-	r.resolves = map[string]string{"anything": "kinfield-family"}
-	sha := r.head()
-
-	code := r.deploy("--app", "anything")
-
-	if code != 0 {
-		t.Fatalf("code = %d, stderr %q", code, r.h.errb)
-	}
-	if want := []string{"deploy --app kinfield-family --config fly.family.toml --image-label " + sha}; !slices.Equal(r.flyDeploys(), want) {
-		t.Errorf("fly deployed %q, want %q", r.flyDeploys(), want)
-	}
-	if want := []string{"app=kinfield-family"}; !slices.Equal(r.nextQueries, want) {
 		t.Errorf("next-deploy queries = %q, want %q", r.nextQueries, want)
 	}
 }
