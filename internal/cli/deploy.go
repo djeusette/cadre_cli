@@ -81,9 +81,9 @@ func runDeploy(env Env, asJSON bool, org string, args []string) int {
 	})
 }
 
-// deploy reads the repo once, asking the server which app an --app name finds, and takes the app's Cadre name from its
-// answer (an older server sends none, and the name stands), picks the apps it deploys, then
-// takes the Vercel path for Vercel apps and the Fly path for any other pick. Anything else ends here.
+// deploy reads the repo once and asks the server which app an --app name finds, taking that app's Cadre name from the
+// answer (an older server sends none, and the name stands). It then picks the apps to deploy, takes the Vercel path
+// for Vercel apps and the Fly path for any other pick. Anything else ends here.
 func deploy(ctx context.Context, s *session, repo string, flags deployFlags) int {
 	shown, err := s.client.ShowRepository(ctx, repo, flags.app)
 	if err != nil {

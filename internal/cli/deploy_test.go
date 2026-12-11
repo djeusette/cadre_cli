@@ -1495,16 +1495,16 @@ func TestDeployRefusesAFormerNameOnAnOlderServer(t *testing.T) {
 // Without --app the repository is read with no app to find.
 func TestDeployAllSendsNoApp(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		args []string
-		fly2 bool
+		name    string
+		args    []string
+		twoApps bool
 	}{
 		{"no flag", nil, false},
 		{"--all", []string{"--all"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newDeployRig(t)
-			if tc.fly2 {
+			if tc.twoApps {
 				r.twoFlyApps()
 			}
 
