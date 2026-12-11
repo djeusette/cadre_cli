@@ -1467,7 +1467,8 @@ func TestDeployTakesTheAppTheServerFinds(t *testing.T) {
 	}
 }
 
-// An older server sends no "app", and the Cadre name still finds the app.
+// An older server sends no "app", and the Cadre name still finds the app. TestDeployRefusesAnAppTheRepoDoesntHave
+// covers any other name being refused.
 func TestDeployByCadreNameOnAnOlderServer(t *testing.T) {
 	r := newDeployRig(t)
 	r.twoFlyApps()
@@ -1483,17 +1484,8 @@ func TestDeployByCadreNameOnAnOlderServer(t *testing.T) {
 	}
 }
 
-// An older server cannot find an app by a former name, so the name finds none.
-func TestDeployRefusesAFormerNameOnAnOlderServer(t *testing.T) {
-	r := newDeployRig(t)
-	r.twoFlyApps()
-	r.targets = strings.Replace(r.targets, `"name":"kinfield",`, `"name":"kinfield","former_names":["linear"],`, 1)
-
-	r.assertRefused(r.deploy("--app", "linear"), "colette-api has no app linear. Its apps: kinfield, kinfield-family.\n")
-}
-
 // Without --app the repository is read with no app to find.
-func TestDeployAllSendsNoApp(t *testing.T) {
+func TestDeployWithoutAppSendsNoApp(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		args    []string
