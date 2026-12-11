@@ -92,7 +92,7 @@ func takeRepoSetFlags(args []string) (repoSetFlags, []string, bool) {
 		(f.statusURL == "" || !f.noStatusURL) &&
 		(f.vercelProject != "" || f.vercelDir == "") &&
 		(f.vercelProject != "" || f.flyApp != "" || f.mobileForm() != "" || f.name == "") &&
-		(f.vercelProject == "" || (f.vercelDir != "" && f.flyConfig == ""))
+		(f.vercelProject == "" || f.vercelDir != "")
 	return f, args, valid
 }
 
